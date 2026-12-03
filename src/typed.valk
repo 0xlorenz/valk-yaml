@@ -3,21 +3,71 @@ use valk.time
 
 @ignore_access
 
+/// Converts an already-decoded `json.Value` into a typed class, struct, container, or primitive `T`.
+///
+/// Useful for inspecting a dynamic discriminator field (such as `kind`) before decoding a subtree
+/// into a concrete class without re-encoding or re-parsing YAML.
+///
+/// ```valk
+/// let doc = yaml.decode(text) ! panic(E.message)
+/// if doc["kind"].string == "Server" {
+///     let server = yaml.from_value[Server](doc["spec"]) ! panic(E.message)
+/// }
+/// ```
++ fn from_value[T](value: json.Value) T !Error {
+    return value_to[T](value, "", false) !>
+}
+
+/// Converts a `json.Value` into `T` using `DecodeOptions` (such as `deny_unknown_fields`).
++ fn from_value_with[T](value: json.Value, options: DecodeOptions) T !Error {
+    return value_to[T](value, "", options.deny_unknown_fields) !>
+}
+
+/// Converts a typed value (class, struct, container, primitive, or `time.DateTime`) into a
+/// `json.Value`, honoring `yaml` field tags (`yaml: "name"`, `yaml: "-"`, `omitempty`).
+///
+/// Cyclic containers become `"(recursion)"` and deeply nested values become `"(too deep)"`.
++ fn to_value(value: $T) json.Value {
+    return value_from(value, Array[uint]{}, 0)
+}
+
+fn path_label(path: String) String {
+    return path.is_empty() ? "Document" : "'" + path + "'"
+}
+
 // `value` as `T`; a value that does not fit throws `.type` naming the key at `path`
-fn value_to[T](value: json.Value, path: String) T !Error {
+fn value_to[T](value: json.Value, path: String, deny_unknown: bool) T !Error {
     #if T.$is_nullable
     if value.is_null : return null
-    return value_to[T.$nonnull](value, path) !>
+    return value_to[T.$nonnull](value, path, deny_unknown) !>
     #elif T.$is_type_of(time.DateTime)
     let text = value.is_string ? value.string : ""
-    return parse_datetime(text) ?! throw .type("'" + path + "' should be a date, or a date and time", 0, 0)
+    return parse_datetime(text) ?! throw .type(path_label(path) + " should be a date, or a date and time", 0, 0)
+    #elif T.$has_method(from_yaml)
+    return T.from_yaml(value) !>
+    #elif T.$has_method(from_yaml_value_opts)
+    return T.from_yaml_value_opts(value, path, deny_unknown) !>
     #elif T.$has_method(from_yaml_value)
     return T.from_yaml_value(value, path) !>
     #elif T.$is_type_of(json.Value) || T.$is_type_of(String) || T.$is_integer || T.$is_float || T.$is_bool || T.$has_method(from_json_value) || T.$has_method(from_json_value_auto) || !T.$is_structural
-    return value.to_type[T]() ! throw .type("'" + path + "' should be " + expected_kind[T](), 0, 0)
+    return value.to_type[T]() ! throw .type(path_label(path) + " should be " + expected_kind[T](), 0, 0)
     #else
-    if !value.is_object : throw .type("'" + path + "' should be a mapping", 0, 0)
+    if !value.is_object : throw .type(path_label(path) + " should be a mapping", 0, 0)
     let source = value.object
+    if deny_unknown {
+        each source as _, source_key {
+            let known = false
+            #loop properties T as prop
+            #if prop.$tag("yaml") != "-"
+            if source_key == prop.$tag("yaml", prop.name) : known = true
+            #end
+            #end
+            if !known {
+                let unknown_key = path.is_empty() ? source_key : path + "." + source_key
+                throw .type("Unknown field '" + unknown_key + "'", 0, 0)
+            }
+        }
+    }
     let result = T {
         #loop properties T as prop
         prop: <{
@@ -33,10 +83,10 @@ fn value_to[T](value: json.Value, path: String) T !Error {
             #if prop.$has_explicit_default_value || prop.$type.$is_nullable || (prop.$has_tag("omitempty") && prop.$has_default_value)
             let field = source.get(name) ! return prop.$default_value
             if field.is_null : return prop.$default_value
-            return value_to[prop](field, key) !>
+            return value_to[prop](field, key, deny_unknown) !>
             #else
             let field = source.get(name) ! throw .type("'" + key + "' is missing", 0, 0)
-            return value_to[prop](field, key) !>
+            return value_to[prop](field, key, deny_unknown) !>
             #end
             #end
         }
@@ -79,13 +129,17 @@ fn is_empty_value(data: $T) bool {
 }
 
 // `data` as a JSON value, as `json.from` makes it, with dates as ISO 8601 text. `stack` holds the
-// objects being written, so one that holds itself becomes "(recursion)" as there.
-fn value_from(data: $T, stack: Array[uint]) json.Value {
+// objects/containers being converted, so cycles become "(recursion)" and excessive nesting "(too deep)".
+fn value_from(data: $T, stack: Array[uint], depth: uint) json.Value {
     #if T.$is_nullable
     if !isset(data) : return null
-    return value_from(data, stack)
+    return value_from(data, stack, depth)
     #elif T.$is_type_of(time.DateTime)
     return json.new_string(data.to_iso8601())
+    #elif T.$has_method(to_yaml)
+    return data.to_yaml()
+    #elif T.$has_method(to_yaml_value_depth)
+    return data.to_yaml_value_depth(stack, depth)
     #elif T.$has_method(to_yaml_value)
     return data.to_yaml_value(stack)
     #elif T.$has_method(to_json_string)
@@ -93,9 +147,9 @@ fn value_from(data: $T, stack: Array[uint]) json.Value {
     #elif T.$is_type_of(json.Value) || T.$is_type_of(String) || T.$is_integer || T.$is_float || T.$is_bool || T.$has_method(to_json_value) || T.$has_method(to_json_value_with_stack) || !T.$is_structural
     return json.from(data)
     #else
+    if depth >= MAX_DEPTH_DEFAULT : return json.new_string("(too deep)")
     #if T.$is_pointer
-    @unsafe
-    let node = data.@cast(ptr).@cast(uint)
+    let node = container_identity(data)
     if stack.contains(node) : return json.new_string("(recursion)")
     stack.append(node)
     #end
@@ -104,10 +158,10 @@ fn value_from(data: $T, stack: Array[uint]) json.Value {
     #if prop.$tag("yaml") != "-"
     #if prop.$has_tag("omitempty")
     if !is_empty_value(prop) {
-        values.set(prop.$tag("yaml", prop.name), value_from(prop, stack))
+        values.set(prop.$tag("yaml", prop.name), value_from(prop, stack, depth + 1))
     }
     #else
-    values.set(prop.$tag("yaml", prop.name), value_from(prop, stack))
+    values.set(prop.$tag("yaml", prop.name), value_from(prop, stack, depth + 1))
     #end
     #end
     #end
@@ -118,23 +172,193 @@ fn value_from(data: $T, stack: Array[uint]) json.Value {
     #end
 }
 
+extend Encoder {
+    // Direct typed YAML encoding without building an intermediate `json.Value` tree.
+    fn write_typed(value: $T, indent: uint, ctx: u8) !Error {
+        #if T.$is_nullable
+        if !isset(value) {
+            this.write_scalar_null(ctx)
+            return
+        }
+        this.write_typed(value, indent, ctx) !>
+        #elif T.$is_type_of(json.Value)
+        this.write_json_value(value, indent, ctx) !>
+        #elif T.$is_type_of(time.DateTime)
+        this.write_scalar_str(value.to_iso8601(), indent, ctx)
+        #elif T.$is_type_of(String)
+        this.write_scalar_str(value, indent, ctx)
+        #elif T.$has_method(to_yaml)
+        this.write_json_value(value.to_yaml(), indent, ctx) !>
+        #elif T.$has_method(write_yaml_direct)
+        value.write_yaml_direct(this, indent, ctx) !>
+        #elif T.$has_method(to_json_string)
+        this.write_scalar_str(value.to_json_string(), indent, ctx)
+        #elif T.$has_method(to_yaml_value)
+        this.write_json_value(value.to_yaml_value(this.stack), indent, ctx) !>
+        #elif T.$is_integer
+        if ctx != CTX_DOC : this.out.write_byte(' ')
+        #if T.$is_signed
+        this.out.write_int_ascii(value.to(int))
+        #else
+        this.out.write_uint_ascii(value.to(uint))
+        #end
+        this.out.write_byte('\n')
+        #elif T.$is_float
+        if ctx != CTX_DOC : this.out.write_byte(' ')
+        write_float(this.out, value.to(float))
+        this.out.write_byte('\n')
+        #elif T.$is_bool
+        if ctx != CTX_DOC : this.out.write_byte(' ')
+        this.out.write(value ? "true\n" : "false\n")
+        #elif T.$has_method(to_json_value) || T.$has_method(to_json_value_with_stack) || !T.$is_structural
+        this.write_json_value(json.from(value), indent, ctx) !>
+        #else
+        let node_id = container_identity(value)
+        let guard = this.enter_container(node_id) !>
+        if guard != 0 {
+            this.write_guard_marker(guard, ctx)
+            return
+        }
+        let has_fields = false
+        #loop object value as prop
+        #if prop.$tag("yaml") != "-"
+        #if prop.$has_tag("omitempty")
+        if !is_empty_value(prop) : has_fields = true
+        #else
+        has_fields = true
+        #end
+        #end
+        #end
+        if !has_fields {
+            this.write_empty_map(ctx)
+            this.leave_container(node_id)
+            return
+        }
+        let child_indent = indent
+        let inline = false
+        if ctx == CTX_MAP_VAL {
+            this.out.write_byte('\n')
+            child_indent = indent + this.step
+        } else if ctx == CTX_SEQ_ITEM {
+            this.out.write_byte(' ')
+            child_indent = indent + 2
+            inline = true
+        }
+        if this.sort_keys {
+            let keys = Array[String]{}
+            #loop object value as prop
+            #if prop.$tag("yaml") != "-"
+            #if prop.$has_tag("omitempty")
+            if !is_empty_value(prop) : keys.append(prop.$tag("yaml", prop.name))
+            #else
+            keys.append(prop.$tag("yaml", prop.name))
+            #end
+            #end
+            #end
+            keys.sort()
+            each keys as wanted, index {
+                #loop object value as prop
+                #if prop.$tag("yaml") != "-"
+                #if prop.$has_tag("omitempty")
+                if !is_empty_value(prop) && wanted == prop.$tag("yaml", prop.name) {
+                    if index > 0 || !inline : this.out.fill(' ', child_indent)
+                    write_string(this.out, wanted)
+                    this.out.write_byte(':')
+                    this.write_typed(prop, child_indent, CTX_MAP_VAL) !>
+                }
+                #else
+                if wanted == prop.$tag("yaml", prop.name) {
+                    if index > 0 || !inline : this.out.fill(' ', child_indent)
+                    write_string(this.out, wanted)
+                    this.out.write_byte(':')
+                    this.write_typed(prop, child_indent, CTX_MAP_VAL) !>
+                }
+                #end
+                #end
+                #end
+            }
+        } else {
+            let first = true
+            #loop object value as prop
+            #if prop.$tag("yaml") != "-"
+            #if prop.$has_tag("omitempty")
+            if !is_empty_value(prop) {
+                if !first || !inline : this.out.fill(' ', child_indent)
+                first = false
+                write_string(this.out, prop.$tag("yaml", prop.name))
+                this.out.write_byte(':')
+                this.write_typed(prop, child_indent, CTX_MAP_VAL) !>
+            }
+            #else
+            if !first || !inline : this.out.fill(' ', child_indent)
+            first = false
+            write_string(this.out, prop.$tag("yaml", prop.name))
+            this.out.write_byte(':')
+            this.write_typed(prop, child_indent, CTX_MAP_VAL) !>
+            #end
+            #end
+            #end
+        }
+        this.leave_container(node_id)
+        #end
+    }
+}
+
 extend Array[YAML_ITEM] {
-    - fn to_yaml_value(stack: Array[uint]) json.Value {
+    - fn write_yaml_direct(enc: Encoder, indent: uint, ctx: u8) !Error {
         #if YAML_ITEM.$is_raw_pointer
         @unsafe
         #end
+        let node_id = container_identity(this)
+        let guard = enc.enter_container(node_id) !>
+        if guard != 0 {
+            enc.write_guard_marker(guard, ctx)
+            return
+        }
+        if this.length == 0 {
+            enc.write_empty_seq(ctx)
+            enc.leave_container(node_id)
+            return
+        }
+        let child_indent = indent
+        let inline = false
+        if ctx == CTX_MAP_VAL {
+            enc.out.write_byte('\n')
+            child_indent = indent + enc.step
+        } else if ctx == CTX_SEQ_ITEM {
+            enc.out.write_byte(' ')
+            child_indent = indent + 2
+            inline = true
+        }
+        each this as item, index {
+            if index > 0 || !inline : enc.out.fill(' ', child_indent)
+            enc.out.write_byte('-')
+            enc.write_typed(item, child_indent, CTX_SEQ_ITEM) !>
+        }
+        enc.leave_container(node_id)
+    }
+
+    - fn to_yaml_value_depth(stack: Array[uint], depth: uint) json.Value {
+        #if YAML_ITEM.$is_raw_pointer
+        @unsafe
+        #end
+        if depth >= MAX_DEPTH_DEFAULT : return json.new_string("(too deep)")
+        let node = container_identity(this)
+        if stack.contains(node) : return json.new_string("(recursion)")
+        stack.append(node)
         let result = Array[json.Value]{}
         each this as item {
-            result.append(value_from(item, stack))
+            result.append(value_from(item, stack, depth + 1))
         }
+        stack.pop_last() _
         return json.new_array(result)
     }
 
-    - static fn from_yaml_value(value: json.Value, path: String) SELF !Error {
-        if !value.is_array : throw .type("'" + path + "' should be a sequence", 0, 0)
+    - static fn from_yaml_value_opts(value: json.Value, path: String, deny_unknown: bool) SELF !Error {
+        if !value.is_array : throw .type(path_label(path) + " should be a sequence", 0, 0)
         let result = SELF.new()
         each value.array as item, index {
-            result.append(value_to[YAML_ITEM](item, path + "[" + index + "]") !>)
+            result.append(value_to[YAML_ITEM](item, path + "[" + index + "]", deny_unknown) !>)
         }
         return result
     }
@@ -142,39 +366,148 @@ extend Array[YAML_ITEM] {
 
 extend HashMap[YAML_KEY, YAML_VALUE] {
     #if YAML_KEY.$is_type_of(String)
-    - fn to_yaml_value(stack: Array[uint]) json.Value {
+    - fn write_yaml_direct(enc: Encoder, indent: uint, ctx: u8) !Error {
+        let node_id = container_identity(this)
+        let guard = enc.enter_container(node_id) !>
+        if guard != 0 {
+            enc.write_guard_marker(guard, ctx)
+            return
+        }
+        if this.length == 0 {
+            enc.write_empty_map(ctx)
+            enc.leave_container(node_id)
+            return
+        }
+        let child_indent = indent
+        let inline = false
+        if ctx == CTX_MAP_VAL {
+            enc.out.write_byte('\n')
+            child_indent = indent + enc.step
+        } else if ctx == CTX_SEQ_ITEM {
+            enc.out.write_byte(' ')
+            child_indent = indent + 2
+            inline = true
+        }
+        if enc.sort_keys {
+            let keys = Array[String]{}
+            each this as _, key : keys.append(key)
+            keys.sort()
+            each keys as key, index {
+                if index > 0 || !inline : enc.out.fill(' ', child_indent)
+                write_string(enc.out, key)
+                enc.out.write_byte(':')
+                let item = this.get(key) ! continue
+                enc.write_typed(item, child_indent, CTX_MAP_VAL) !>
+            }
+        } else {
+            let first = true
+            each this as item, key {
+                if !first || !inline : enc.out.fill(' ', child_indent)
+                first = false
+                write_string(enc.out, key)
+                enc.out.write_byte(':')
+                enc.write_typed(item, child_indent, CTX_MAP_VAL) !>
+            }
+        }
+        enc.leave_container(node_id)
+    }
+
+    - fn to_yaml_value_depth(stack: Array[uint], depth: uint) json.Value {
+        if depth >= MAX_DEPTH_DEFAULT : return json.new_string("(too deep)")
+        let node = container_identity(this)
+        if stack.contains(node) : return json.new_string("(recursion)")
+        stack.append(node)
         let result = Map[json.Value]{}
         each this as item, key {
-            result.set(key, value_from(item, stack))
+            result.set(key, value_from(item, stack, depth + 1))
         }
+        stack.pop_last() _
         return json.new_object(result)
     }
 
-    - static fn from_yaml_value(value: json.Value, path: String) SELF !Error {
-        if !value.is_object : throw .type("'" + path + "' should be a mapping", 0, 0)
+    - static fn from_yaml_value_opts(value: json.Value, path: String, deny_unknown: bool) SELF !Error {
+        if !value.is_object : throw .type(path_label(path) + " should be a mapping", 0, 0)
         let result = SELF.new()
         each value.object as item, key {
             let item_path = path.is_empty() ? key : path + "." + key
-            result.set(key, value_to[YAML_VALUE](item, item_path) !>)
+            result.set(key, value_to[YAML_VALUE](item, item_path, deny_unknown) !>)
         }
         return result
     }
     #elif YAML_KEY.$is_integer && !YAML_KEY.$is_enum
-    - fn to_yaml_value(stack: Array[uint]) json.Value {
+    - fn write_yaml_direct(enc: Encoder, indent: uint, ctx: u8) !Error {
+        let node_id = container_identity(this)
+        let guard = enc.enter_container(node_id) !>
+        if guard != 0 {
+            enc.write_guard_marker(guard, ctx)
+            return
+        }
+        if this.length == 0 {
+            enc.write_empty_map(ctx)
+            enc.leave_container(node_id)
+            return
+        }
+        let child_indent = indent
+        let inline = false
+        if ctx == CTX_MAP_VAL {
+            enc.out.write_byte('\n')
+            child_indent = indent + enc.step
+        } else if ctx == CTX_SEQ_ITEM {
+            enc.out.write_byte(' ')
+            child_indent = indent + 2
+            inline = true
+        }
+        if enc.sort_keys {
+            let keys = Array[String]{}
+            each this as _, key : keys.append(key.to_string())
+            keys.sort()
+            each keys as key_str, index {
+                let key = key_str.to(YAML_KEY) ! continue
+                let item = this.get(key) ! continue
+                if index > 0 || !inline : enc.out.fill(' ', child_indent)
+                enc.out.write_byte('"')
+                enc.out.write(key_str)
+                enc.out.write("\":")
+                enc.write_typed(item, child_indent, CTX_MAP_VAL) !>
+            }
+        } else {
+            let first = true
+            each this as item, key {
+                if !first || !inline : enc.out.fill(' ', child_indent)
+                first = false
+                enc.out.write_byte('"')
+                #if YAML_KEY.$is_signed
+                enc.out.write_int_ascii(key.to(int))
+                #else
+                enc.out.write_uint_ascii(key.to(uint))
+                #end
+                enc.out.write("\":")
+                enc.write_typed(item, child_indent, CTX_MAP_VAL) !>
+            }
+        }
+        enc.leave_container(node_id)
+    }
+
+    - fn to_yaml_value_depth(stack: Array[uint], depth: uint) json.Value {
+        if depth >= MAX_DEPTH_DEFAULT : return json.new_string("(too deep)")
+        let node = container_identity(this)
+        if stack.contains(node) : return json.new_string("(recursion)")
+        stack.append(node)
         let result = Map[json.Value]{}
         each this as item, key {
-            result.set(key.to_string(), value_from(item, stack))
+            result.set(key.to_string(), value_from(item, stack, depth + 1))
         }
+        stack.pop_last() _
         return json.new_object(result)
     }
 
-    - static fn from_yaml_value(value: json.Value, path: String) SELF !Error {
-        if !value.is_object : throw .type("'" + path + "' should be a mapping", 0, 0)
+    - static fn from_yaml_value_opts(value: json.Value, path: String, deny_unknown: bool) SELF !Error {
+        if !value.is_object : throw .type(path_label(path) + " should be a mapping", 0, 0)
         let result = SELF.new()
         each value.object as item, key {
             let item_path = path.is_empty() ? key : path + "." + key
             let number = key.to(YAML_KEY) ! throw .type("'" + item_path + "' should have an integer key", 0, 0)
-            result.set(number, value_to[YAML_VALUE](item, item_path) !>)
+            result.set(number, value_to[YAML_VALUE](item, item_path, deny_unknown) !>)
         }
         return result
     }
@@ -183,20 +516,148 @@ extend HashMap[YAML_KEY, YAML_VALUE] {
 
 extend FlatMap[YAML_FLAT_KEY, YAML_FLAT_VALUE] {
     #if YAML_FLAT_KEY.$is_type_of(String)
-    - fn to_yaml_value(stack: Array[uint]) json.Value {
+    - fn write_yaml_direct(enc: Encoder, indent: uint, ctx: u8) !Error {
+        let node_id = container_identity(this)
+        let guard = enc.enter_container(node_id) !>
+        if guard != 0 {
+            enc.write_guard_marker(guard, ctx)
+            return
+        }
+        if this.length == 0 {
+            enc.write_empty_map(ctx)
+            enc.leave_container(node_id)
+            return
+        }
+        let child_indent = indent
+        let inline = false
+        if ctx == CTX_MAP_VAL {
+            enc.out.write_byte('\n')
+            child_indent = indent + enc.step
+        } else if ctx == CTX_SEQ_ITEM {
+            enc.out.write_byte(' ')
+            child_indent = indent + 2
+            inline = true
+        }
+        if enc.sort_keys {
+            let keys = Array[String]{}
+            each this as _, key : keys.append(key)
+            keys.sort()
+            each keys as key, index {
+                if index > 0 || !inline : enc.out.fill(' ', child_indent)
+                write_string(enc.out, key)
+                enc.out.write_byte(':')
+                let item = this.get(key) ! continue
+                enc.write_typed(item, child_indent, CTX_MAP_VAL) !>
+            }
+        } else {
+            let first = true
+            each this as item, key {
+                if !first || !inline : enc.out.fill(' ', child_indent)
+                first = false
+                write_string(enc.out, key)
+                enc.out.write_byte(':')
+                enc.write_typed(item, child_indent, CTX_MAP_VAL) !>
+            }
+        }
+        enc.leave_container(node_id)
+    }
+
+    - fn to_yaml_value_depth(stack: Array[uint], depth: uint) json.Value {
+        if depth >= MAX_DEPTH_DEFAULT : return json.new_string("(too deep)")
+        let node = container_identity(this)
+        if stack.contains(node) : return json.new_string("(recursion)")
+        stack.append(node)
         let result = Map[json.Value]{}
         each this as item, key {
-            result.set(key, value_from(item, stack))
+            result.set(key, value_from(item, stack, depth + 1))
         }
+        stack.pop_last() _
         return json.new_object(result)
     }
 
-    - static fn from_yaml_value(value: json.Value, path: String) SELF !Error {
-        if !value.is_object : throw .type("'" + path + "' should be a mapping", 0, 0)
+    - static fn from_yaml_value_opts(value: json.Value, path: String, deny_unknown: bool) SELF !Error {
+        if !value.is_object : throw .type(path_label(path) + " should be a mapping", 0, 0)
         let result = SELF.new()
         each value.object as item, key {
             let item_path = path.is_empty() ? key : path + "." + key
-            result.set(key, value_to[YAML_FLAT_VALUE](item, item_path) !>)
+            result.set(key, value_to[YAML_FLAT_VALUE](item, item_path, deny_unknown) !>)
+        }
+        return result
+    }
+    #elif YAML_FLAT_KEY.$is_integer && !YAML_FLAT_KEY.$is_enum
+    - fn write_yaml_direct(enc: Encoder, indent: uint, ctx: u8) !Error {
+        let node_id = container_identity(this)
+        let guard = enc.enter_container(node_id) !>
+        if guard != 0 {
+            enc.write_guard_marker(guard, ctx)
+            return
+        }
+        if this.length == 0 {
+            enc.write_empty_map(ctx)
+            enc.leave_container(node_id)
+            return
+        }
+        let child_indent = indent
+        let inline = false
+        if ctx == CTX_MAP_VAL {
+            enc.out.write_byte('\n')
+            child_indent = indent + enc.step
+        } else if ctx == CTX_SEQ_ITEM {
+            enc.out.write_byte(' ')
+            child_indent = indent + 2
+            inline = true
+        }
+        if enc.sort_keys {
+            let keys = Array[String]{}
+            each this as _, key : keys.append(key.to_string())
+            keys.sort()
+            each keys as key_str, index {
+                let key = key_str.to(YAML_FLAT_KEY) ! continue
+                let item = this.get(key) ! continue
+                if index > 0 || !inline : enc.out.fill(' ', child_indent)
+                enc.out.write_byte('"')
+                enc.out.write(key_str)
+                enc.out.write("\":")
+                enc.write_typed(item, child_indent, CTX_MAP_VAL) !>
+            }
+        } else {
+            let first = true
+            each this as item, key {
+                if !first || !inline : enc.out.fill(' ', child_indent)
+                first = false
+                enc.out.write_byte('"')
+                #if YAML_FLAT_KEY.$is_signed
+                enc.out.write_int_ascii(key.to(int))
+                #else
+                enc.out.write_uint_ascii(key.to(uint))
+                #end
+                enc.out.write("\":")
+                enc.write_typed(item, child_indent, CTX_MAP_VAL) !>
+            }
+        }
+        enc.leave_container(node_id)
+    }
+
+    - fn to_yaml_value_depth(stack: Array[uint], depth: uint) json.Value {
+        if depth >= MAX_DEPTH_DEFAULT : return json.new_string("(too deep)")
+        let node = container_identity(this)
+        if stack.contains(node) : return json.new_string("(recursion)")
+        stack.append(node)
+        let result = Map[json.Value]{}
+        each this as item, key {
+            result.set(key.to_string(), value_from(item, stack, depth + 1))
+        }
+        stack.pop_last() _
+        return json.new_object(result)
+    }
+
+    - static fn from_yaml_value_opts(value: json.Value, path: String, deny_unknown: bool) SELF !Error {
+        if !value.is_object : throw .type(path_label(path) + " should be a mapping", 0, 0)
+        let result = SELF.new()
+        each value.object as item, key {
+            let item_path = path.is_empty() ? key : path + "." + key
+            let number = key.to(YAML_FLAT_KEY) ! throw .type("'" + item_path + "' should have an integer key", 0, 0)
+            result.set(number, value_to[YAML_FLAT_VALUE](item, item_path, deny_unknown) !>)
         }
         return result
     }
@@ -204,38 +665,110 @@ extend FlatMap[YAML_FLAT_KEY, YAML_FLAT_VALUE] {
 }
 
 extend HashSet[YAML_SET_ITEM] {
-    - fn to_yaml_value(stack: Array[uint]) json.Value {
+    - fn write_yaml_direct(enc: Encoder, indent: uint, ctx: u8) !Error {
+        let node_id = container_identity(this)
+        let guard = enc.enter_container(node_id) !>
+        if guard != 0 {
+            enc.write_guard_marker(guard, ctx)
+            return
+        }
+        if this.length == 0 {
+            enc.write_empty_seq(ctx)
+            enc.leave_container(node_id)
+            return
+        }
+        let child_indent = indent
+        let inline = false
+        if ctx == CTX_MAP_VAL {
+            enc.out.write_byte('\n')
+            child_indent = indent + enc.step
+        } else if ctx == CTX_SEQ_ITEM {
+            enc.out.write_byte(' ')
+            child_indent = indent + 2
+            inline = true
+        }
+        let first = true
+        each this as item {
+            if !first || !inline : enc.out.fill(' ', child_indent)
+            first = false
+            enc.out.write_byte('-')
+            enc.write_typed(item, child_indent, CTX_SEQ_ITEM) !>
+        }
+        enc.leave_container(node_id)
+    }
+
+    - fn to_yaml_value_depth(stack: Array[uint], depth: uint) json.Value {
+        if depth >= MAX_DEPTH_DEFAULT : return json.new_string("(too deep)")
+        let node = container_identity(this)
+        if stack.contains(node) : return json.new_string("(recursion)")
+        stack.append(node)
         let result = Array[json.Value]{}
         each this as item {
-            result.append(value_from(item, stack))
+            result.append(value_from(item, stack, depth + 1))
         }
+        stack.pop_last() _
         return json.new_array(result)
     }
 
-    - static fn from_yaml_value(value: json.Value, path: String) SELF !Error {
-        if !value.is_array : throw .type("'" + path + "' should be a sequence", 0, 0)
+    - static fn from_yaml_value_opts(value: json.Value, path: String, deny_unknown: bool) SELF !Error {
+        if !value.is_array : throw .type(path_label(path) + " should be a sequence", 0, 0)
         let result = SELF.new()
         each value.array as item, index {
-            result.add(value_to[YAML_SET_ITEM](item, path + "[" + index + "]") !>)
+            result.add(value_to[YAML_SET_ITEM](item, path + "[" + index + "]", deny_unknown) !>)
         }
         return result
     }
 }
 
 extend Deque[YAML_DEQUE_ITEM] {
-    - fn to_yaml_value(stack: Array[uint]) json.Value {
+    - fn write_yaml_direct(enc: Encoder, indent: uint, ctx: u8) !Error {
+        let node_id = container_identity(this)
+        let guard = enc.enter_container(node_id) !>
+        if guard != 0 {
+            enc.write_guard_marker(guard, ctx)
+            return
+        }
+        if this.length == 0 {
+            enc.write_empty_seq(ctx)
+            enc.leave_container(node_id)
+            return
+        }
+        let child_indent = indent
+        let inline = false
+        if ctx == CTX_MAP_VAL {
+            enc.out.write_byte('\n')
+            child_indent = indent + enc.step
+        } else if ctx == CTX_SEQ_ITEM {
+            enc.out.write_byte(' ')
+            child_indent = indent + 2
+            inline = true
+        }
+        each this as item, index {
+            if index > 0 || !inline : enc.out.fill(' ', child_indent)
+            enc.out.write_byte('-')
+            enc.write_typed(item, child_indent, CTX_SEQ_ITEM) !>
+        }
+        enc.leave_container(node_id)
+    }
+
+    - fn to_yaml_value_depth(stack: Array[uint], depth: uint) json.Value {
+        if depth >= MAX_DEPTH_DEFAULT : return json.new_string("(too deep)")
+        let node = container_identity(this)
+        if stack.contains(node) : return json.new_string("(recursion)")
+        stack.append(node)
         let result = Array[json.Value]{}
         each this as item {
-            result.append(value_from(item, stack))
+            result.append(value_from(item, stack, depth + 1))
         }
+        stack.pop_last() _
         return json.new_array(result)
     }
 
-    - static fn from_yaml_value(value: json.Value, path: String) SELF !Error {
-        if !value.is_array : throw .type("'" + path + "' should be a sequence", 0, 0)
+    - static fn from_yaml_value_opts(value: json.Value, path: String, deny_unknown: bool) SELF !Error {
+        if !value.is_array : throw .type(path_label(path) + " should be a sequence", 0, 0)
         let result = SELF.new()
         each value.array as item, index {
-            result.push_back(value_to[YAML_DEQUE_ITEM](item, path + "[" + index + "]") !>)
+            result.push_back(value_to[YAML_DEQUE_ITEM](item, path + "[" + index + "]", deny_unknown) !>)
         }
         return result
     }
@@ -255,24 +788,27 @@ fn parse_datetime(text: String) ?time.DateTime {
         i++
     } else {
         if text[i] != ' ' && text[i] != '\t' : return null
-        while text[i] == ' ' || text[i] == '\t' : i++
+        while i < n && (text[i] == ' ' || text[i] == '\t') : i++
     }
+    if i >= n : return null
     // The hour may have one digit
-    let hour_digits: uint = is_digit(text[i + 1]) ? 2 : 1
+    let hour_digits: uint = (i + 1 < n && is_digit(text[i + 1])) ? 2 : 1
     let hour = read_digits(text, i, hour_digits) ?! return null
     i += hour_digits
-    if text[i] != ':' : return null
+    if i >= n || text[i] != ':' : return null
     let minute = read_digits(text, i + 1, 2) ?! return null
     i += 3
     let second: uint = 0
     let microsecond: uint = 0
-    if text[i] == ':' {
+    if i < n && text[i] == ':' {
         second = read_digits(text, i + 1, 2) ?! return null
         i += 3
-        if text[i] == '.' {
+        if i < n && text[i] == '.' {
             i++
+            let frac_count: uint = 0
             let digits: uint = 0
-            while is_digit(text[i]) {
+            while i < n && is_digit(text[i]) {
+                frac_count++
                 // Microseconds keep six digits; more are cut off
                 if digits < 6 {
                     microsecond = microsecond * 10 + (text[i] - '0').to(uint)
@@ -280,40 +816,47 @@ fn parse_datetime(text: String) ?time.DateTime {
                 }
                 i++
             }
+            if frac_count == 0 : return null
             while digits < 6 {
                 microsecond = microsecond * 10
                 digits++
             }
         }
     }
-    while text[i] == ' ' || text[i] == '\t' : i++
+    while i < n && (text[i] == ' ' || text[i] == '\t') : i++
     let offset: int = 0
-    if text[i] == 'Z' || text[i] == 'z' {
+    if i < n && (text[i] == 'Z' || text[i] == 'z') {
         i++
-    } else if text[i] == '+' || text[i] == '-' {
+    } else if i < n && (text[i] == '+' || text[i] == '-') {
         let sign = text[i]
         i++
-        let digits: uint = is_digit(text[i + 1]) ? 2 : 1
+        if i >= n : return null
+        let digits: uint = (i + 1 < n && is_digit(text[i + 1])) ? 2 : 1
         let hours = read_digits(text, i, digits) ?! return null
         i += digits
         let minutes: uint = 0
-        if text[i] == ':' {
+        if i < n && text[i] == ':' {
             minutes = read_digits(text, i + 1, 2) ?! return null
             i += 3
+        } else if digits == 2 && i + 2 <= n && is_digit(text[i]) && is_digit(text[i + 1]) {
+            // Compact ISO-8601 offset such as +0530 or -0500
+            minutes = read_digits(text, i, 2) ?! return null
+            i += 2
         }
+        if hours > 23 || minutes > 59 : return null
         offset = (hours * 60 + minutes).to(int)
         if sign == '-' : offset = 0 - offset
     }
     if i != n : return null
-    let local = time.DateTime.new(year.to(int), month, day, hour, minute, second, microsecond) !? null
-    if !isset(local) : return null
-    if offset == 0 : return local
-    return local.add_minutes(0 - offset) !? null
+    let local_dt = time.DateTime.new(year.to(int), month, day, hour, minute, second, microsecond) !? null
+    if !isset(local_dt) : return null
+    if offset == 0 : return local_dt
+    return local_dt.add_minutes(0 - offset) !? null
 }
 
 // The number written with exactly `count` digits at `at`
 fn read_digits(text: String, at: uint, count: uint) ?uint {
-    if at + count > text.length : return null
+    if at > text.length || count > text.length - at : return null
     let value: uint = 0
     let i: uint = 0
     while i < count {

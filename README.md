@@ -40,8 +40,10 @@ fn main() {
 
 Every field of the class must be in the document, unless it is nullable or has a default. The
 error names the key: `'server.host' is missing`, `'server.port' should be an integer that fits
-the field`. A `time.DateTime` field takes a YAML timestamp (`2001-12-14t21:59:43.10-05:00`,
-`2002-12-14`), converted to UTC.
+the field`, or `Document should be a mapping`. A `time.DateTime` field takes a YAML timestamp
+(`2001-12-14t21:59:43.10-05:00`, `2002-12-14`, `2024-03-10T10:30:00+0530`), converted to UTC.
+Typed decoding and encoding support `Array`, `HashMap` (`String` and integer keys), `FlatMap`
+(`String` and integer keys), `HashSet`, `Deque`, nullables, and `json.Value`.
 
 ### Field tags
 
@@ -60,7 +62,29 @@ class Server {
 - `` `yaml: "-"` `` or `$tag(yaml: "-")`: skips the field on encode and fills its default value on decode.
 - `$tag(omitempty)` (or `` `yaml: "name", omitempty` ``): omits zero, empty, or null values on encode, and allows missing or `null` values on decode when the field has a default value.
 
-## When the shape is not fixed
+### Custom type hooks
+
+Define `+ fn to_yaml() json.Value` and `+ static fn from_yaml(value: json.Value) SELF !yaml.Error`
+on your own class or struct to customize YAML serialization and deserialization (types with
+`to_json_string` / `from_json_value` are also supported automatically):
+
+```rust
+class KeyPair {
+    key: String
+    value: int
+
+    + fn to_yaml() json.Value {
+        return json.new_string(this.key + "=" + this.value)
+    }
+
+    + static fn from_yaml(value: json.Value) KeyPair !yaml.Error {
+        if !value.is_string : throw .type("Expected key=value", 0, 0)
+        // ...
+    }
+}
+```
+
+## Dynamic documents and multi-document streams
 
 `decode` returns a `json.Value`, the document type of the standard library's `json` package, so
 everything that works with JSON works here:
@@ -72,8 +96,69 @@ println(document["tags"][0].string)
 each document["servers"].array as server : println(server["name"].string)
 ```
 
-`yaml.encode(document)` writes one back out. A text with several documents, separated by `---`,
-is read with `decode_all` and written with `encode_all`.
+- `yaml.encode(document)` writes a `json.Value` back out.
+- `decode_all` / `encode_all` read and write multi-document streams separated by `---`.
+- `decode_all_to[T]` / `encode_all_of[T]` read and write multi-document typed streams (such as Kubernetes manifests).
+- `from_value[T](value)` / `from_value_with[T](value, options)` and `to_value(item)` convert between `json.Value` and typed classes/structs without re-encoding or re-parsing — handy for dispatching on a dynamic discriminator field like `kind`.
+
+## Options and safety limits
+
+Use `DecodeOptions` with `decode_with`, `decode_all_with`, `decode_to_with`, `decode_all_to_with`,
+`from_value_with`, `decode_bytes*`, and `Reader`:
+
+- `max_depth` (default `256`, clamped to `512`)
+- `max_nodes` (default `10_000_000`; `0` = unlimited)
+- `max_alias_expansions` (default `100_000`; `0` = unlimited)
+- `max_input_bytes` (default `64 MiB`; `0` = unlimited)
+- `allow_duplicate_keys` (default `false`): when `true`, later keys overwrite earlier ones instead of throwing `.duplicate`
+- `deny_unknown_fields` (default `false`): when `true`, typed decoding throws `.type` on undeclared keys
+- `resolve_merge_keys` (default `true`): when `false`, `<<` is treated as a regular key
+
+Use `EncodeOptions` with `encode_with`, `encode_all_with`, `encode_of_with`, `encode_all_of_with`,
+`encode_*_into`, `encode_*_in`, `encode_*_to_writer`, and `Writer`:
+
+- `indent` (default `2`, clamped to `1..9`)
+- `sort_keys` (default `false`): emit mapping keys and class/struct fields in sorted order
+- `explicit_start` (default `false`): emit a leading `---` before every document
+- `max_depth` (default `256`, clamped to `512`)
+
+`encode` / `encode_of` safely detect cycles and excessive nesting, writing `(recursion)` or
+`(too deep)` instead of overflowing the stack. The `*_with`, `*_into`, and `*_in` variants throw
+`.limit` on cycles or depth exceeded.
+
+## High-performance, zero-copy, and streaming APIs
+
+Alongside the simple `String`-based API, `valk-yaml` provides a safe zero-copy and streaming tier
+for hot paths and large multi-document files:
+
+- **Zero-copy byte-slice decoding**: `decode_bytes`, `decode_all_bytes`, `decode_bytes_to[T]`, and
+  `decode_all_bytes_to[T]` accept `local &[u8]` directly (from `ByteBuffer`, slices, network or
+  mmap buffers) with explicit bounds checks and no input copy.
+- **Direct typed encoding**: `encode_of` and all `encode_of_*` variants serialize classes, structs,
+  and containers straight to the output buffer without building an intermediate `json.Value` tree.
+- **Buffer-reusing & fixed-slice encoding**:
+  - `encode_into`, `encode_all_into`, `encode_of_into`, `encode_all_of_into` write directly into a
+    caller-owned `ByteBuffer` and return bytes written.
+  - `encode_in` and `encode_of_in` write into a fixed `local mut &[u8]` slice (throwing `.limit`
+    if the slice is too small).
+  - `encode_to_writer`, `encode_all_to_writer`, `encode_of_to_writer`, `encode_all_of_to_writer`
+    stream directly to any `io.Writer`.
+- **Streaming `Reader` and `Writer`**:
+  ```rust
+  // Pull one document at a time, reusing internal buffers across documents
+  let reader = yaml.Reader.new(stream) // or yaml.Reader.from_bytes(buf.view())
+  while true {
+      let doc = reader.next() ! panic(E.message)
+      if !isset(doc) : break
+      println("#%{doc.index}: %{doc.value["kind"].string}")
+  }
+
+  // Or pull typed documents directly with reader.next_to[MyType]()
+  // Stream documents out to any io.Writer or ByteBuffer
+  let writer = yaml.Writer.new(out_buffer)
+  writer.write_of(first) ! panic("write failed")
+  writer.write_of(second) ! panic("write failed")
+  ```
 
 ## What it reads
 
@@ -90,34 +175,32 @@ Scalars follow YAML 1.2's core schema: `null`, `~` and an empty value are null; 
 `false` (and `True`, `TRUE`, ...) are bools; `12`, `0o17` and `0x1F` are integers; `1.5`, `1e3`,
 `.inf` and `.nan` are floats; everything else, and everything quoted, is a string. So `yes`, `on`
 and `0755` are the text and the integer they look like in YAML 1.2, not YAML 1.1's bool and octal
-number. The tags `!!str`, `!!int`, `!!float`, `!!bool` and `!!null` override that; a tag this
-package does not know keeps a scalar's text.
+number. The tags `!!str`, `!!int`, `!!float`, `!!bool`, `!!null`, and `!!binary` (base64) override
+that; a tag this package does not know keeps a scalar's text.
 
-Mapping keys are strings, as written: `1: one` has the key `"1"`. A mapping that gives a key twice
-is an error, and merged keys come before a mapping's own, which win.
-
-An alias shares the value its anchor holds. Aliases may expand a document to a million values,
-and beyond that to ten times the values written out, after which reading stops with `limit`; so
-does nesting deeper than 256 levels.
+Mapping keys are strings, as written: `1: one` has the key `"1"`. By default, a mapping that gives
+a key twice is an error (`allow_duplicate_keys: true` overrides this), and merged keys come before
+a mapping's own, which win.
 
 Not supported: mappings and sequences as keys (`[a, b]: c`, `? [a]`), as a `json.Value` only has
 text keys, and an alias to a node from inside that node.
 
 ## Writing
 
-`encode` and `encode_of` write block style, two spaces deep, with sequences indented under their
-key. A string is quoted only when it has to be: when it would read back as something else
-(`"true"`, `"12"`, `"null"`), holds characters that mean something in YAML, or would read as a
-bool, number or date to a YAML 1.1 reader such as PyYAML (`"yes"`, `"0755"`, `"2001-12-14"`).
-A string of several lines is written as a literal block. Floats always keep a `.` or an exponent,
-so they read back as floats.
+`encode` and `encode_of` write block style, two spaces deep by default, with sequences indented
+under their key. A string is quoted only when it has to be: when it would read back as something
+else (`"true"`, `"12"`, `"null"`), holds characters that mean something in YAML (including C0/C1
+control characters), or would read as a bool, number or date to a YAML 1.1 reader such as PyYAML
+(`"yes"`, `"0755"`, `"2001-12-14"`). A string of several lines is written as a literal block.
+Floats always keep a `.` or an exponent, so they read back as floats.
 
 ## Errors
 
 `yaml.Error` is a tagged union with variants `.syntax(message, line, column)`,
 `.duplicate(message, line, column)` (a key given twice), `.type(message, line, column)` (a tag or
-a class field that does not fit), and `.limit(message, line, column)` (an alias bomb, or nesting
-too deep), with `E.message`, `E.line`, `E.column`, and `E.to_string()` getters:
+a class field that does not fit), and `.limit(message, line, column)` (alias expansion, node count,
+input size, cycle, output buffer size, or nesting depth exceeded), with `E.message`, `E.line`,
+`E.column`, and `E.to_string()` getters:
 
 ```rust
 yaml.decode(text) ! {

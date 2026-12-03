@@ -1,0 +1,168 @@
+use yaml
+use valk.json
+use valk.time
+
+class TimeHolder {
+    at: time.DateTime
+}
+
+fn must_fail_kind(text: String, expected: String) bool {
+    yaml.decode_all(text) ! {
+        let got = match E : String {
+            .syntax(_, _, _) => "syntax"
+            .duplicate(_, _, _) => "duplicate"
+            .type(_, _, _) => "type"
+            .limit(_, _, _) => "limit"
+        }
+        return got == expected
+    }
+    return false
+}
+
+test "Bugfix: \\U escape rejects UTF-16 surrogates" {
+    assert(must_fail_kind("\"\\U0000D800\"\n", "syntax"))
+    assert(must_fail_kind("\"\\U0000DFFF\"\n", "syntax"))
+    assert(must_fail_kind("\"\\U00110000\"\n", "syntax"))
+
+    // Valid \U still works
+    let ok = yaml.decode("\"\\U0001F600\"\n") ! { assert(false) return }
+    assert(ok.string == "😀")
+}
+
+test "Bugfix: flow-mode document markers and adjacent colons after key properties" {
+    // Document markers inside flow plain scalars fail cleanly
+    assert(must_fail_kind("[foo\n---\nbar]\n", "syntax"))
+    assert(must_fail_kind("[foo\n...\nbar]\n", "syntax"))
+    assert(must_fail_kind("{a: foo\n---\nbar}\n", "syntax"))
+
+    // Adjacent colons after anchored or tagged keys in flow collections
+    let m1 = yaml.decode("{&k \"a\":1, b: *k}\n") ! { println(E.message) assert(false) return }
+    assert(m1["a"].int == 1 && m1["b"].string == "a")
+
+    let m2 = yaml.decode("{!!str \"a\":1}\n") ! { println(E.message) assert(false) return }
+    assert(m2["a"].int == 1)
+
+    let s1 = yaml.decode("[&k \"a\":1]\n") ! { println(E.message) assert(false) return }
+    assert(s1[0]["a"].int == 1)
+}
+
+test "Bugfix: !!int and !!float overflow errors and unanchored tagged keys" {
+    // Overflowing !!int throws .type instead of silently becoming float or string
+    assert(must_fail_kind("a: !!int 99999999999999999999999999\n", "type"))
+    assert(must_fail_kind("a: !!int 0xffffffffffffffffffff\n", "type"))
+    assert(must_fail_kind("a: !!int 0o77777777777777777777777777\n", "type"))
+    assert(must_fail_kind("a: !!int 0x8000000000000000\n", "type"))
+
+    // Overflowing !!float throws .type instead of silently becoming 0.0
+    assert(must_fail_kind("a: !!float 0xffffffffffffffffffff\n", "type"))
+    assert(must_fail_kind("a: !!float 0o77777777777777777777777777\n", "type"))
+    assert(must_fail_kind("a: !!float 1e99999\n", "type"))
+
+    // Valid !!int and !!float still work
+    let ok = yaml.decode("a: !!int 0x10\nb: !!float 0o10\nc: !!float .inf\n") ! { println(E.message) assert(false) return }
+    assert(ok["a"].int == 16 && ok["b"].float == 8.0 && ok["c"].float.is_infinite())
+
+    // Unanchored tagged key validates its tag
+    assert(must_fail_kind("!!int notanint: 1\n", "type"))
+    assert(must_fail_kind("!!bool nope: 1\n", "type"))
+    let valid_key = yaml.decode("!!int 42: ok\n") ! { println(E.message) assert(false) return }
+    assert(valid_key["42"].string == "ok")
+}
+
+test "Bugfix: parse_datetime trailing dot, invalid timezone offsets, and compact ISO-8601" {
+    let bad_dates = Array[String]{
+        "at: 2001-12-14T10:00:00.\n"
+        "at: 2001-12-14T10:00:00+24:00\n"
+        "at: 2001-12-14T10:00:00+99:99\n"
+        "at: 2001-12-14T10:00:00-25:00\n"
+        "at: 2001-12-14T10:00:00+05:60\n"
+        "at: 2001-12-14T10:00:00+\n"
+        "at: 2001-12-14T\n"
+    }
+    each bad_dates as sample {
+        let failed = false
+        yaml.decode_to[TimeHolder](sample) ! {
+            assert(E is .type)
+            failed = true
+        }
+        assert(failed)
+    }
+
+    // Valid compact ISO-8601 offsets (+0530, -0500)
+    let compact_plus = yaml.decode_to[TimeHolder]("at: 2024-03-10T10:30:00+0530\n") ! { println(E.message) assert(false) return }
+    assert(compact_plus.at.hour() == 5 && compact_plus.at.minute() == 0)
+
+    let compact_minus = yaml.decode_to[TimeHolder]("at: 2024-03-10T10:00:00-0500\n") ! { println(E.message) assert(false) return }
+    assert(compact_minus.at.hour() == 15 && compact_minus.at.minute() == 0)
+}
+
+test "Bugfix: embedded NUL bytes, EOF backslash, and %YAML version validation" {
+    // Embedded NUL after value reports \0 instead of 'the end of the text'
+    let nul_err = false
+    yaml.decode("a: \"hi\"\x00\n") ! {
+        assert(E is .syntax)
+        assert(E.message.contains("\\0"))
+        nul_err = true
+    }
+    assert(nul_err)
+
+    // Trailing backslash at EOF inside double quotes reports unclosed quote
+    let bs_err = false
+    yaml.decode("a: \"\\") ! {
+        assert(E is .syntax)
+        assert(E.message == "A quoted value was not closed")
+        assert(E.line == 1 && E.column == 4)
+        bs_err = true
+    }
+    assert(bs_err)
+
+    // %YAML version validation rejects malformed 1.x versions
+    assert(must_fail_kind("\%YAML 1.2.3\n---\na\n", "syntax"))
+    assert(must_fail_kind("\%YAML 1..\n---\na\n", "syntax"))
+    assert(must_fail_kind("\%YAML 1.2x\n---\na\n", "syntax"))
+    let v_ok = yaml.decode("\%YAML 1.2\n---\na: 1\n") ! { println(E.message) assert(false) return }
+    assert(v_ok["a"].int == 1)
+}
+
+test "C1 control characters U+0080..U+009F escaping and round-trip" {
+    let doc = json.new_object()
+    doc.set("c1_start", json.new_string("a\xc2\x80b"))
+    doc.set("nel", json.new_string("a\xc2\x85b"))
+    doc.set("c1_end", json.new_string("a\xc2\x9fb"))
+    doc.set("c1_multiline", json.new_string("line1\n\xc2\x82line2\n"))
+
+    let text = yaml.encode(doc)
+    assert(text.contains("c1_start: \"a\\x80b\"\n"))
+    assert(text.contains("nel: \"a\\Nb\"\n"))
+    assert(text.contains("c1_end: \"a\\x9fb\"\n"))
+    // Multiline with C1 char cannot be a literal block
+    assert(text.contains("c1_multiline: \"line1\\n\\x82line2\\n\"\n"))
+
+    let back = yaml.decode(text) ! { println(E.message) assert(false) return }
+    assert(back["c1_start"].string == "a\xc2\x80b")
+    assert(back["nel"].string == "a\xc2\x85b")
+    assert(back["c1_end"].string == "a\xc2\x9fb")
+    assert(back["c1_multiline"].string == "line1\n\xc2\x82line2\n")
+}
+
+test "!!binary base64 tag support" {
+    let text = "
+hello: !!binary SGVsbG8sIFdvcmxkIQ==
+block: !!binary |
+  SGVs
+  bG8=
+empty: !!binary \"\"
+raw: !!binary AAEC/w==
+"
+    let doc = yaml.decode(text) ! { println(E.message) assert(false) return }
+    assert(doc["hello"].string == "Hello, World!")
+    assert(doc["block"].string == "Hello")
+    assert(doc["empty"].string == "")
+    let raw = doc["raw"].string
+    assert(raw.length == 4 && raw[0] == 0 && raw[1] == 1 && raw[2] == 2 && raw[3] == 0xff)
+
+    // Invalid base64 throws .type
+    assert(must_fail_kind("a: !!binary not@base64!\n", "type"))
+    assert(must_fail_kind("a: !!binary A\n", "type"))
+    assert(must_fail_kind("a: !!binary [1]\n", "type"))
+}

@@ -1,0 +1,58 @@
+// Configuration options for YAML decoding and encoding.
+
+// Safe upper bound on nesting depth: Valk coroutines run on a 1 MiB stack, so requests larger
+// than this are clamped rather than allowed to overflow the call stack.
+value MAX_DEPTH_DEFAULT (256)
+value MAX_DEPTH_CEILING (512)
+value MAX_NODES_DEFAULT (10_000_000)
+value MAX_ALIAS_EXPANSIONS_DEFAULT (100_000)
+value MAX_INPUT_BYTES_DEFAULT (64 * 1024 * 1024)
+
+/// Limits and behavior flags for YAML decoding.
+///
+/// All fields have safe defaults. A limit of `0` disables that cap, except `max_depth`, which is
+/// clamped to `512` so untrusted input cannot overflow the call stack.
++ struct DecodeOptions {
+    /// Maximum nesting depth of mappings and sequences (default `256`, clamped to `512`).
+    + max_depth: uint (MAX_DEPTH_DEFAULT)
+    /// Maximum total YAML nodes produced per document, including expanded aliases (default `10_000_000`; `0` = unlimited).
+    + max_nodes: uint (MAX_NODES_DEFAULT)
+    /// Maximum nodes introduced by alias expansion per document (default `100_000`; `0` = unlimited).
+    + max_alias_expansions: uint (MAX_ALIAS_EXPANSIONS_DEFAULT)
+    /// Maximum input length in bytes (default `64 * 1024 * 1024` = 64 MiB; `0` = unlimited).
+    + max_input_bytes: uint (MAX_INPUT_BYTES_DEFAULT)
+    /// When `true`, duplicate keys in a mapping overwrite earlier entries instead of throwing `.duplicate` (default `false`).
+    + allow_duplicate_keys: bool (false)
+    /// When `true`, typed decoding (`decode_to_with`, `decode_bytes_to`, `from_value_with`, `Reader.next_to`) throws `.type` on keys not declared on the target class or struct (default `false`).
+    + deny_unknown_fields: bool (false)
+    /// When `true`, `<<` merge keys merge referenced mappings into the enclosing mapping (default `true`). When `false`, `<<` is read as a regular key.
+    + resolve_merge_keys: bool (true)
+}
+
+/// Formatting and safety options for YAML encoding.
++ struct EncodeOptions {
+    /// Spaces per indentation level (default `2`, clamped to `1..9`; `0` uses `2`).
+    + indent: uint (2)
+    /// When `true`, mapping keys and class/struct fields are emitted in ascending byte order (default `false`).
+    + sort_keys: bool (false)
+    /// When `true`, every document (including the first) starts with `---\n` (default `false`).
+    + explicit_start: bool (false)
+    /// Maximum container nesting depth (default `256`, clamped to `512`).
+    + max_depth: uint (MAX_DEPTH_DEFAULT)
+}
+
+fn effective_decode_depth(max_depth: uint) uint {
+    if max_depth > MAX_DEPTH_CEILING : return MAX_DEPTH_CEILING
+    return max_depth
+}
+
+fn effective_encode_indent(indent: uint) uint {
+    if indent == 0 : return 2
+    if indent > 9 : return 9
+    return indent
+}
+
+fn effective_encode_depth(max_depth: uint) uint {
+    if max_depth > MAX_DEPTH_CEILING : return MAX_DEPTH_CEILING
+    return max_depth
+}

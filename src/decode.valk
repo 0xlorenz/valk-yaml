@@ -1,5 +1,112 @@
 use valk.json
 
+/// One YAML document yielded by `Reader.next`.
+///
+/// Wraps `value` so a YAML document whose value is `null` (such as `---\nnull\n`) is distinct
+/// from the end of the stream (`null` returned by `Reader.next`).
++ struct Document {
+    /// The decoded document value.
+    + value: json.Value
+    /// Zero-based index of this document in the stream.
+    + index: uint (0)
+}
+
+/// Pull-based streaming reader over a multi-document YAML stream.
+///
+/// Reuses the parser's internal scratch buffer and maps across documents instead of loading the
+/// whole stream into an `Array[json.Value]` at once.
+///
+/// ```valk
+/// let reader = yaml.Reader.new(text)
+/// while true {
+///     let doc = reader.next() ! panic(E.message)
+///     if !isset(doc) : break
+///     println(doc.value["kind"].string)
+/// }
+/// ```
++ class Reader {
+    - source: &[u8]
+    - bom_offset: uint (0)
+    - raw_length: uint (0)
+    - options: DecodeOptions
+    - parser: Parser
+    - started: bool (false)
+    - eof: bool (false)
+    - indent: int (-1)
+    - doc_index: uint (0)
+
+    /// Creates a streaming reader over `text` without copying it.
+    + static fn new(text: String, options: DecodeOptions (DecodeOptions{})) Reader {
+        let raw_len = text.length
+        let trimmed = has_utf8_bom(text) ? text.range(3, raw_len - 3) : text
+        return Reader {
+            source: trimmed.view()
+            bom_offset: 0
+            raw_length: raw_len
+            options: options
+            parser: Parser.new(trimmed, options)
+        }
+    }
+
+    /// Creates a streaming reader over an owned byte slice (`ByteBuffer`, `String`, or `[u8]`)
+    /// without copying it.
+    + static fn from_bytes(data: &[u8], options: DecodeOptions (DecodeOptions{})) Reader {
+        let raw_len = data.length
+        let bom: uint = has_utf8_bom(data) ? 3 : 0
+        return Reader {
+            source: data
+            bom_offset: bom
+            raw_length: raw_len
+            options: options
+            parser: Parser.new(null, options)
+        }
+    }
+
+    /// Whether the stream has reached the end of input.
+    + get done: bool {
+        return this.eof
+    }
+
+    /// Rewinds the reader to the start of the stream, reusing its internal buffers.
+    + fn reset() {
+        this.parser.reset_stream()
+        this.started = false
+        this.eof = false
+        this.indent = -1
+        this.doc_index = 0
+    }
+
+    /// Reads and returns the next document, or `null` at the end of the stream.
+    + fn next() ?Document !Error {
+        if this.eof : return null
+        let src = this.source.view(this.bom_offset, this.source.length - this.bom_offset)
+        if !this.started {
+            if this.options.max_input_bytes > 0 && this.raw_length > this.options.max_input_bytes {
+                throw .limit("Input exceeds " + this.options.max_input_bytes + " bytes", 1, 1)
+            }
+            this.indent = this.parser.scan_lines(src) !>
+            this.started = true
+        }
+        let found, value, next_indent = this.parser.next_document(src, this.indent, false) !>
+        this.indent = next_indent
+        if !found {
+            this.eof = true
+            return null
+        }
+        let idx = this.doc_index
+        this.doc_index++
+        return Document { value: value, index: idx }
+    }
+
+    /// Reads the next document and decodes it directly into `T`, or returns `null` at the end of
+    /// the stream.
+    + fn next_to[T]() ?T !Error {
+        let doc = this.next() !>
+        if !isset(doc) : return null
+        return value_to[T](doc.value, "", this.options.deny_unknown_fields) !>
+    }
+}
+
 /// Reads one YAML document and returns it as a `json.Value`, so everything that works with JSON
 /// works with it.
 ///
@@ -13,7 +120,19 @@ use valk.json
 /// println(config["server"]["port"].int)
 /// ```
 + fn decode(text: String) json.Value !Error {
-    let documents = parse_stream(text, true) !>
+    return decode_with(text, DecodeOptions{}) !>
+}
+
+/// Reads one YAML document using custom `DecodeOptions`.
++ fn decode_with(text: String, options: DecodeOptions) json.Value !Error {
+    let documents = parse_stream_string(text, options, true) !>
+    if documents.length == 0 : return null
+    return documents.get(0) !? null
+}
+
+/// Reads one YAML document directly from a borrowed byte slice without copying the input.
++ fn decode_bytes(data: local &[u8], options: DecodeOptions (DecodeOptions{})) json.Value !Error {
+    let documents = parse_stream_bytes(data, null, options, true) !>
     if documents.length == 0 : return null
     return documents.get(0) !? null
 }
@@ -26,7 +145,17 @@ use valk.json
 /// }
 /// ```
 + fn decode_all(text: String) Array[json.Value] !Error {
-    return parse_stream(text, false) !>
+    return decode_all_with(text, DecodeOptions{}) !>
+}
+
+/// Reads every document in a YAML text using custom `DecodeOptions`.
++ fn decode_all_with(text: String, options: DecodeOptions) Array[json.Value] !Error {
+    return parse_stream_string(text, options, false) !>
+}
+
+/// Reads every document directly from a borrowed byte slice without copying the input.
++ fn decode_all_bytes(data: local &[u8], options: DecodeOptions (DecodeOptions{})) Array[json.Value] !Error {
+    return parse_stream_bytes(data, null, options, false) !>
 }
 
 /// Reads one YAML document into a class or struct of your own.
@@ -47,79 +176,160 @@ use valk.json
 /// let settings = yaml.decode_to[Settings](text) ! panic("%{E.message}")
 /// ```
 + fn decode_to[T](text: String) T !Error {
-    let document = decode(text) !>
-    return value_to[T](document, "") !>
+    return decode_to_with[T](text, DecodeOptions{}) !>
 }
 
-fn parse_stream(text: String, single: bool) Array[json.Value] !Error {
-    // A byte order mark is not part of the first line
-    let source = text.starts_with("\xef\xbb\xbf") ? text.range(3, text.length - 3) : text
-    let p = Parser { text: source, buf: ByteBuffer.new(64) }
-    let documents = Array[json.Value]{}
-    let indent = p.scan_lines() !>
-    while true {
-        // `%YAML` and `%TAG` lines
-        let directives = false
-        let version = false
-        p.handles.clear()
-        while indent == 0 && p.peek() == '%' {
-            directives = true
-            version = p.read_directive(version) !>
-            indent = p.next_content() !>
-        }
-        if directives && !(p.peek() == '-' && p.is_marker(p.at)) : p.fail("A directive needs a document after it, started with '---'")
-        if p.done() : break
-        if p.peek() == '.' && p.is_marker(p.at) {
-            // A document end with no document
-            p.at += 3
-            indent = p.next_content() !>
-            continue
-        }
-        if single && documents.length == 1 : p.fail("A second document starts here; use decode_all to read them all")
-        // A mapping or sequence cannot start on the line of `---`
-        let explicit = p.peek() == '-' && p.is_marker(p.at)
-        if explicit : p.at += 3
+/// Reads one YAML document into `T` using custom `DecodeOptions` (such as `deny_unknown_fields`).
++ fn decode_to_with[T](text: String, options: DecodeOptions) T !Error {
+    let document = decode_with(text, options) !>
+    return value_to[T](document, "", options.deny_unknown_fields) !>
+}
 
-        p.anchors.clear()
-        p.depth = 0
-        documents.append(p.parse_value(-1, false, !explicit) !>)
-        indent = p.next_content() !>
-        if indent >= 0 : p.fail("Expected the end of the document")
-        if p.peek() == '.' && p.is_marker(p.at) {
-            p.at += 3
-            indent = p.next_content() !>
-        }
+/// Reads one YAML document directly from a borrowed byte slice into `T`.
++ fn decode_bytes_to[T](data: local &[u8], options: DecodeOptions (DecodeOptions{})) T !Error {
+    let document = decode_bytes(data, options) !>
+    return value_to[T](document, "", options.deny_unknown_fields) !>
+}
+
+/// Reads every document in a multi-document YAML text into an `Array[T]`.
++ fn decode_all_to[T](text: String) Array[T] !Error {
+    return decode_all_to_with[T](text, DecodeOptions{}) !>
+}
+
+/// Reads every document in a multi-document YAML text into an `Array[T]` using custom `DecodeOptions`.
++ fn decode_all_to_with[T](text: String, options: DecodeOptions) Array[T] !Error {
+    let documents = decode_all_with(text, options) !>
+    let result = Array[T]{}
+    each documents as doc {
+        result.append(value_to[T](doc, "", options.deny_unknown_fields) !>)
+    }
+    return result
+}
+
+/// Reads every document from a borrowed byte slice into an `Array[T]`.
++ fn decode_all_bytes_to[T](data: local &[u8], options: DecodeOptions (DecodeOptions{})) Array[T] !Error {
+    let documents = decode_all_bytes(data, options) !>
+    let result = Array[T]{}
+    each documents as doc {
+        result.append(value_to[T](doc, "", options.deny_unknown_fields) !>)
+    }
+    return result
+}
+
+fn has_utf8_bom(data: local &[u8]) bool {
+    return data.length >= 3 && data[0] == 0xef && data[1] == 0xbb && data[2] == 0xbf
+}
+
+fn parse_stream_string(text: String, options: DecodeOptions, single: bool) Array[json.Value] !Error {
+    if options.max_input_bytes > 0 && text.length > options.max_input_bytes {
+        throw .limit("Input exceeds " + options.max_input_bytes + " bytes", 1, 1)
+    }
+    // A byte order mark is not part of the first line
+    let source = has_utf8_bom(text) ? text.range(3, text.length - 3) : text
+    return parse_stream_prepared(source.view(), source, options, single) !>
+}
+
+fn parse_stream_bytes(data: local &[u8], owned_text: ?String, options: DecodeOptions, single: bool) Array[json.Value] !Error {
+    if options.max_input_bytes > 0 && data.length > options.max_input_bytes {
+        throw .limit("Input exceeds " + options.max_input_bytes + " bytes", 1, 1)
+    }
+    let src = has_utf8_bom(data) ? data.view(3, data.length - 3) : data
+    return parse_stream_prepared(src, owned_text, options, single) !>
+}
+
+fn parse_stream_prepared(src: local &[u8], owned_text: ?String, options: DecodeOptions, single: bool) Array[json.Value] !Error {
+    let p = Parser.new(owned_text, options)
+    let documents = Array[json.Value]{}
+    let indent = p.scan_lines(src) !>
+    while true {
+        let reject_second = single && documents.length == 1
+        let found, doc, next_indent = p.next_document(src, indent, reject_second) !>
+        indent = next_indent
+        if !found : break
+        documents.append(doc)
     }
     return documents
 }
 
 extend Parser {
+    // Parses the next document starting at `start_indent`. Returns `(found, value, next_indent)`.
+    fn next_document(src: local &[u8], start_indent: int, reject_second: bool) (bool, json.Value, int) !Error {
+        let indent = start_indent
+        while true {
+            // `%YAML` and `%TAG` lines
+            let directives = false
+            let version = false
+            this.handles.clear()
+            while indent == 0 && !this.done(src) && src[this.at] == '%' {
+                directives = true
+                version = this.read_directive(src, version) !>
+                indent = this.next_content(src) !>
+            }
+            if directives && !(!this.done(src) && src[this.at] == '-' && this.is_marker(src, this.at)) {
+                this.fail(src, "A directive needs a document after it, started with '---'")
+            }
+            if this.done(src) : return (false, null, -1)
+            if src[this.at] == '.' && this.is_marker(src, this.at) {
+                // A document end with no document
+                this.at += 3
+                indent = this.next_content(src) !>
+                continue
+            }
+            if reject_second : this.fail(src, "A second document starts here; use decode_all to read them all")
+            // A mapping or sequence cannot start on the line of `---`
+            let explicit = src[this.at] == '-' && this.is_marker(src, this.at)
+            if explicit : this.at += 3
+
+            this.reset_doc()
+            let doc = this.parse_value(src, -1, false, !explicit) !>
+            indent = this.next_content(src) !>
+            if indent >= 0 : this.fail(src, "Expected the end of the document")
+            if !this.done(src) && src[this.at] == '.' && this.is_marker(src, this.at) {
+                this.at += 3
+                indent = this.next_content(src) !>
+            }
+            return (true, doc, indent)
+        }
+    }
+
     // `%YAML 1.2` or `%TAG !e! tag:example.com,2000:`; other directives are read past. Returns
     // whether a `%YAML` has been seen.
-    fn read_directive(version: bool) bool !Error {
+    fn read_directive(src: local &[u8], version: bool) bool !Error {
+        let len = src.length
         let start = this.at
         this.at++
-        let name = this.read_name()
-        this.skip_spaces()
+        let name = this.read_name(src)
+        this.skip_spaces(src)
         if name == "YAML" {
-            if version : this.fail_at(start, "A document can only have one \%YAML directive")
+            if version : this.fail_at(src, start, "A document can only have one \%YAML directive")
             let number_start = this.at
-            while is_digit(this.peek()) || this.peek() == '.' : this.at++
-            let number = this.text.range(number_start, this.at - number_start)
-            if !number.starts_with("1.") || number.length < 3 : this.fail_at(number_start, "This reads YAML 1.x, not '" + number + "'")
+            while this.at < len && !is_blank(src[this.at]) && src[this.at] != '#' : this.at++
+            let number = this.slice_str(src, number_start, this.at - number_start)
+            let valid = number.starts_with("1.") && number.length >= 3
+            if valid {
+                let vi: uint = 2
+                while vi < number.length {
+                    if !is_digit(number[vi]) {
+                        valid = false
+                        break
+                    }
+                    vi++
+                }
+            }
+            if !valid : this.fail_at(src, number_start, "This reads YAML 1.x, not '" + number + "'")
             return true
         }
         if name == "TAG" {
-            let handle = this.read_name()
-            this.skip_spaces()
+            let handle = this.read_name(src)
+            this.skip_spaces(src)
             let prefix_start = this.at
-            while !is_blank(this.peek()) : this.at++
-            let prefix = this.text.range(prefix_start, this.at - prefix_start)
-            if !handle.starts_with("!") || !handle.ends_with("!") || prefix.length == 0 : this.fail_at(start, "Expected '\%TAG !handle! prefix'")
+            while this.at < len && !is_blank(src[this.at]) : this.at++
+            let prefix = this.slice_str(src, prefix_start, this.at - prefix_start)
+            if !handle.starts_with("!") || !handle.ends_with("!") || prefix.length == 0 : this.fail_at(src, start, "Expected '\%TAG !handle! prefix'")
             this.handles.set(handle, prefix)
             return version
         }
-        this.skip_to_break()
+        this.skip_to_break(src)
         return version
     }
 }

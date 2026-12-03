@@ -8,142 +8,150 @@ extend Parser {
     // the collection it belongs to; a value on the lines below must be indented further, except
     // for a sequence under a key (`in_map`), which may sit at the key's own indent. `compact`
     // allows a mapping or sequence to start on this line.
-    fn parse_value(parent: int, in_map: bool, compact: bool) json.Value !Error {
-        this.skip_spaces()
+    fn parse_value(src: local &[u8], parent: int, in_map: bool, compact: bool) json.Value !Error {
+        this.skip_spaces(src)
         let start = this.at
-        let props = this.read_props() !>
-        if this.at_line_end() {
-            let indent = this.next_content() !>
-            if indent > parent : return this.parse_node(parent, indent, true, props, in_map) !>
-            if indent == parent && in_map && this.at_entry() {
+        let props = this.read_props(src) !>
+        if this.at_line_end(src) {
+            let indent = this.next_content(src) !>
+            if indent > parent : return this.parse_node(src, parent, indent, true, props, in_map) !>
+            if indent == parent && in_map && this.at_entry(src) {
                 let before = this.nodes
-                this.enter() !>
-                let items = this.parse_block_sequence(indent) !>
+                this.enter(src) !>
+                let items = this.parse_block_sequence(src, indent) !>
                 this.depth--
-                return this.finish(props, items, before) !>
+                return this.finish(src, props, items, before) !>
             }
-            return this.empty_value(props) !>
+            return this.empty_value(src, props) !>
         }
         // Properties on the same line as the value are read again with it, as they may belong
         // to a key
         this.at = start
-        return this.parse_node(parent, this.column(), compact, Props{}, false) !>
+        return this.parse_node(src, parent, this.column(src), compact, Props{}, false) !>
     }
 
     // A node starting at the cursor, in column `col`. `compact` allows a mapping or sequence to
     // start on this line, as after `- `. `outer` are properties from the line above, and
     // `in_map` allows a sequence below them at the indent of the key they follow.
-    fn parse_node(parent: int, col: int, compact: bool, outer: Props, in_map: bool) json.Value !Error {
-        this.enter() !>
+    fn parse_node(src: local &[u8], parent: int, col: int, compact: bool, outer: Props, in_map: bool) json.Value !Error {
+        this.enter(src) !>
         let before = this.nodes
         let start = this.at
-        let props = this.read_props() !>
+        let props = this.read_props(src) !>
         let conflict = (props.anchor.length > 0 && outer.anchor.length > 0) || (props.tag.length > 0 && outer.tag.length > 0)
         if props.anchor.length == 0 : props.anchor = outer.anchor
         if props.tag.length == 0 : props.tag = outer.tag
 
         // Properties alone on their line belong to the value below
-        if start != this.at && this.at_line_end() {
-            if conflict : this.fail_at(start, "A value has two anchors or two tags")
-            let indent = this.next_content() !>
+        if start != this.at && this.at_line_end(src) {
+            if conflict : this.fail_at(src, start, "A value has two anchors or two tags")
+            let indent = this.next_content(src) !>
             let value: json.Value = null
             if indent > parent {
-                value = this.parse_node(parent, indent, true, props, in_map) !>
-            } else if indent == parent && in_map && this.at_entry() {
-                value = this.finish(props, this.parse_block_sequence(indent) !>, before) !>
+                value = this.parse_node(src, parent, indent, true, props, in_map) !>
+            } else if indent == parent && in_map && this.at_entry(src) {
+                value = this.finish(src, props, this.parse_block_sequence(src, indent) !>, before) !>
             } else {
-                value = this.empty_value(props) !>
+                value = this.empty_value(src, props) !>
             }
             this.depth--
             return value
         }
 
-        let ch = this.peek()
-        let next = this.peek_at(1)
+        let ch = this.peek(src)
+        let next_blank = is_blank_at(src, this.at + 1)
         let value: json.Value = null
-        let key_line = !(ch == '-' && is_blank(next)) && ch != '|' && ch != '>' && ch != '[' && ch != '{' && this.line_has_key()
-        if conflict && !key_line : this.fail_at(start, "A value has two anchors or two tags")
-        if ch == '-' && is_blank(next) {
-            if !compact : this.fail("A sequence cannot start on the same line as its key")
-            if start != this.at : this.fail_at(start, "Properties cannot go before a sequence entry on its line")
-            value = this.parse_block_sequence(col) !>
-        } else if ch == '?' && is_blank(next) {
-            if !compact : this.fail("A mapping cannot start on the same line as its key")
-            if start != this.at : this.fail_at(start, "Properties cannot go before a '? ' key on its line")
-            value = this.parse_block_mapping(col) !>
+        let key_line = !(ch == '-' && next_blank) && ch != '|' && ch != '>' && ch != '[' && ch != '{' && this.line_has_key(src)
+        if conflict && !key_line : this.fail_at(src, start, "A value has two anchors or two tags")
+        if ch == '-' && next_blank {
+            if !compact : this.fail(src, "A sequence cannot start on the same line as its key")
+            if start != this.at : this.fail_at(src, start, "Properties cannot go before a sequence entry on its line")
+            value = this.parse_block_sequence(src, col) !>
+        } else if ch == '?' && next_blank {
+            if !compact : this.fail(src, "A mapping cannot start on the same line as its key")
+            if start != this.at : this.fail_at(src, start, "Properties cannot go before a '? ' key on its line")
+            value = this.parse_block_mapping(src, col) !>
         } else if ch == '|' || ch == '>' {
-            value = this.read_block_scalar(parent, props.tag) !>
+            value = this.read_block_scalar(src, parent, props.tag) !>
         } else if ch == '[' || ch == '{' {
-            value = this.flow_node() !>
-            this.skip_spaces()
-            if this.peek() == ':' && is_blank(this.peek_at(1)) : this.fail("A flow collection cannot be a key: complex keys are not supported")
+            value = this.flow_node(src) !>
+            this.skip_spaces(src)
+            if this.at < src.length && src[this.at] == ':' && is_blank_at(src, this.at + 1) {
+                this.fail(src, "A flow collection cannot be a key: complex keys are not supported")
+            }
         } else if key_line {
-            if !compact : this.fail("A mapping cannot start on the same line as its key")
+            if !compact : this.fail(src, "A mapping cannot start on the same line as its key")
             // Properties on the key's line belong to the key
             this.at = start
-            let map = this.parse_block_mapping(col) !>
+            let map = this.parse_block_mapping(src, col) !>
             this.depth--
-            return this.finish(outer, map, before) !>
+            return this.finish(src, outer, map, before) !>
         } else if ch == '*' {
-            if start != this.at : this.fail_at(start, "An alias cannot have an anchor or a tag")
-            value = this.read_alias() !>
+            if start != this.at : this.fail_at(src, start, "An alias cannot have an anchor or a tag")
+            value = this.read_alias(src) !>
         } else if ch == '"' || ch == '\'' {
-            let text = this.read_quoted(ch) !>
-            value = this.scalar_value(text, false, props.tag) !>
+            let text = this.read_quoted(src, ch) !>
+            value = this.scalar_value(src, text, false, props.tag) !>
         } else {
-            this.check_plain_start(false) !>
-            value = this.scalar_value(this.read_block_plain(parent) !>, true, props.tag) !>
+            this.check_plain_start(src, false) !>
+            value = this.scalar_value(src, this.read_block_plain(src, parent) !>, true, props.tag) !>
         }
         this.depth--
-        return this.finish(props, value, before) !>
+        return this.finish(src, props, value, before) !>
     }
 
     // Whether the scalar or alias at the cursor is followed by `: ` on its line. Leaves the
     // cursor where it was.
-    fn line_has_key() bool !Error {
+    fn line_has_key(src: local &[u8]) bool !Error {
         let start = this.at
-        let ch = this.peek()
+        if start >= src.length : return false
+        let ch = src[start]
         if ch == '*' {
             this.at++
-            this.read_name()
+            this.read_name(src)
         } else if ch == '"' || ch == '\'' {
-            let line = this.line_of_quote()
+            let line = this.line_of_quote(src)
             if !line {
                 this.at = start
                 return false
             }
         } else {
-            this.scan_plain_line(false)
+            this.scan_plain_line(src, false)
         }
-        this.skip_spaces()
-        let found = this.peek() == ':' && is_blank(this.peek_at(1))
+        this.skip_spaces(src)
+        let found = this.at < src.length && src[this.at] == ':' && is_blank_at(src, this.at + 1)
         this.at = start
         return found
     }
 
     // Moves past a quoted scalar that closes on this line; false when it does not
-    fn line_of_quote() bool {
-        let text = this.text
-        let quote = text[this.at]
+    fn line_of_quote(src: local &[u8]) bool {
+        let len = src.length
+        let quote = src[this.at]
         let at = this.at + 1
-        while true {
-            let ch = text[at]
-            if at >= text.length || ch == '\n' || ch == '\r' : return false
+        while at < len {
+            let ch = src[at]
+            if ch == '\n' || ch == '\r' : return false
             if ch == quote {
-                if quote == '\'' && text[at + 1] == '\'' {
+                if quote == '\'' && at + 1 < len && src[at + 1] == '\'' {
                     at += 2
                     continue
                 }
                 this.at = at + 1
                 return true
             }
-            if ch == '\\' && quote == '"' : at++
+            if ch == '\\' && quote == '"' {
+                at++
+                if at >= len : return false
+            }
             at++
         }
+        return false
     }
 
     // `key: value` lines in column `col`, starting at the first key
-    fn parse_block_mapping(col: int) json.Value !Error {
+    fn parse_block_mapping(src: local &[u8], col: int) json.Value !Error {
+        let map_at = this.at
         let entries = Map[json.Value]{}
         let merges: ?Array[json.Value] = null
         while true {
@@ -151,146 +159,150 @@ extend Parser {
             let plain = false
             let key = ""
             let value: json.Value = null
-            if this.peek() == '?' && is_blank(this.peek_at(1)) {
+            if this.at < src.length && src[this.at] == '?' && is_blank_at(src, this.at + 1) {
                 // `? key` and, on a line of its own, `: value`
                 this.at++
-                key = this.read_explicit_key(col) !>
-                let indent = this.next_content() !>
-                if indent == col && this.peek() == ':' && is_blank(this.peek_at(1)) {
+                key = this.read_explicit_key(src, col) !>
+                let indent = this.next_content(src) !>
+                if indent == col && this.at < src.length && src[this.at] == ':' && is_blank_at(src, this.at + 1) {
                     this.at++
-                    value = this.parse_value(col, true, true) !>
+                    value = this.parse_value(src, col, true, true) !>
                 } else {
-                    value = this.scalar_value("", true, "") !>
+                    value = this.scalar_value(src, "", true, "") !>
                 }
             } else {
-                plain = this.read_key() !>
+                plain = this.read_key(src) !>
                 key = this.scalar_text ?? ""
                 this.at++ // `:`
-                value = this.parse_value(col, true, false) !>
+                value = this.parse_value(src, col, true, false) !>
             }
-            if plain && key == "<<" {
-                this.check_merge(value, key_at) !>
+            if this.resolve_merge_keys && plain && key == "<<" {
+                this.check_merge(src, value, key_at) !>
                 let list = merges ?? Array[json.Value]{}
                 list.append(value)
                 merges = list
             } else {
-                if entries.has(key) : this.fail_duplicate(key_at, key)
+                if !this.allow_duplicate_keys && entries.has(key) : this.fail_duplicate(src, key_at, key)
                 entries.set(key, value)
             }
-            let indent = this.next_content() !>
+            let indent = this.next_content(src) !>
             if indent < col : break
-            if indent > col : this.fail("This line is indented further than the keys of its mapping")
+            if indent > col : this.fail(src, "This line is indented further than the keys of its mapping")
         }
-        return this.build_map(entries, merges)
+        return this.build_map(src, map_at, entries, merges) !>
     }
 
     // An implicit key up to its `:`, which it leaves the cursor on. The key's text goes in
     // `scalar_text`; returns whether it was a plain scalar.
-    fn read_key() bool !Error {
+    fn read_key(src: local &[u8]) bool !Error {
         let before = this.nodes
-        let props = this.read_props() !>
-        let ch = this.peek()
-        let next = this.peek_at(1)
+        let props = this.read_props(src) !>
+        let ch = this.peek(src)
+        let next_blank = is_blank_at(src, this.at + 1)
         let plain = false
         let key = ""
-        if ch == ':' && is_blank(next) {
+        if this.at < src.length && ch == ':' && next_blank {
             // An empty key
         } else if ch == '*' {
-            if props.anchor.length > 0 || props.tag.length > 0 : this.fail("An alias cannot have an anchor or a tag")
-            key = this.key_of(this.read_alias() !>) !>
+            if props.anchor.length > 0 || props.tag.length > 0 : this.fail(src, "An alias cannot have an anchor or a tag")
+            key = this.key_of(src, this.read_alias(src) !>) !>
         } else if ch == '"' || ch == '\'' {
             let start = this.at
-            key = this.read_quoted(ch) !>
-            each this.text.range(start, this.at - start) as c {
-                if c == '\n' || c == '\r' : this.fail_at(start, "A key must be on one line")
+            key = this.read_quoted(src, ch) !>
+            let ki = start
+            while ki < this.at {
+                let c = src[ki]
+                if c == '\n' || c == '\r' : this.fail_at(src, start, "A key must be on one line")
+                ki++
             }
-        } else if ch == '-' && is_blank(next) {
-            this.fail("Expected a key, found a sequence entry")
-        } else if ch == '?' && is_blank(next) {
-            this.fail("Properties cannot go before a '? ' key on its line")
+        } else if ch == '-' && next_blank {
+            this.fail(src, "Expected a key, found a sequence entry")
+        } else if ch == '?' && next_blank {
+            this.fail(src, "Properties cannot go before a '? ' key on its line")
         } else if ch == '[' || ch == '{' {
-            this.fail("A flow collection cannot be a key: complex keys are not supported")
+            this.fail(src, "A flow collection cannot be a key: complex keys are not supported")
         } else if ch == '|' || ch == '>' {
-            this.fail("A block scalar cannot be a key")
+            this.fail(src, "A block scalar cannot be a key")
         } else {
-            this.check_plain_start(false) !>
+            this.check_plain_start(src, false) !>
             let start = this.at
-            let end = this.scan_plain_line(false)
-            key = this.text.range(start, end - start)
+            let end = this.scan_plain_line(src, false)
+            key = this.slice_str(src, start, end - start)
             plain = props.tag.length == 0
         }
-        this.skip_spaces()
-        if this.peek() != ':' || !is_blank(this.peek_at(1)) {
-            if this.at_line_end() : this.fail("Expected ':' after the key '" + key + "'")
-            this.fail("Expected ':' after the key '" + key + "', found '" + show_byte(this.peek()) + "'")
+        this.skip_spaces(src)
+        if this.at >= src.length || src[this.at] != ':' || !is_blank_at(src, this.at + 1) {
+            if this.at_line_end(src) : this.fail(src, "Expected ':' after the key '" + key + "'")
+            this.fail(src, "Expected ':' after the key '" + key + "', found '" + show_byte_at(src, this.at) + "'")
         }
-        if props.anchor.length > 0 {
-            this.nodes++
-            this.finish(props, this.scalar_value(key, plain, props.tag) !>, before) !>
+        if props.anchor.length > 0 || props.tag.length > 0 {
+            let key_value = this.scalar_value(src, key, plain, props.tag) !>
+            this.finish(src, props, key_value, before) !>
         }
         this.scalar_text = key
         return plain
     }
 
     // The key after `? `, which may be any scalar
-    fn read_explicit_key(col: int) String !Error {
+    fn read_explicit_key(src: local &[u8], col: int) String !Error {
         let key_at = this.at
         this.scalar_text = null
-        let key = this.parse_value(col, false, true) !>
-        if key.is_array || key.is_object : this.fail_at(key_at, "A mapping or sequence cannot be a key: complex keys are not supported")
-        return this.scalar_text ?? (this.key_of(key) !>)
+        let key = this.parse_value(src, col, false, true) !>
+        if key.is_array || key.is_object : this.fail_at(src, key_at, "A mapping or sequence cannot be a key: complex keys are not supported")
+        return this.scalar_text ?? (this.key_of(src, key) !>)
     }
 
     // `- item` lines in column `col`, starting at the first `-`
-    fn parse_block_sequence(col: int) json.Value !Error {
+    fn parse_block_sequence(src: local &[u8], col: int) json.Value !Error {
+        let seq_at = this.at
         let items = Array[json.Value]{}
         while true {
             this.at++ // `-`
-            items.append(this.parse_value(col, false, true) !>)
-            let indent = this.next_content() !>
-            if indent > col : this.fail("This line is indented further than the entries of its sequence")
-            if indent < col || !this.at_entry() : break
+            items.append(this.parse_value(src, col, false, true) !>)
+            let indent = this.next_content(src) !>
+            if indent > col : this.fail(src, "This line is indented further than the entries of its sequence")
+            if indent < col || !this.at_entry(src) : break
         }
-        this.nodes++
+        this.add_nodes(src, seq_at, 1) !>
         return json.new_array(items)
     }
 
     // A value that is not there: null, or the empty string for `!!str`
-    fn empty_value(props: Props) json.Value !Error {
+    fn empty_value(src: local &[u8], props: Props) json.Value !Error {
         let before = this.nodes
-        let value = this.scalar_value("", true, props.tag) !>
-        return this.finish(props, value, before) !>
+        let value = this.scalar_value(src, "", true, props.tag) !>
+        return this.finish(src, props, value, before) !>
     }
 
     // What a key that is an alias reads as
-    fn key_of(value: json.Value) String !Error {
+    fn key_of(src: local &[u8], value: json.Value) String !Error {
         match value {
             String as text => return text
             int as number => return number.to_string()
             float as number => return number.to_shortest_string()
             bool as yes => return yes ? "true" : "false"
             null => return ""
-            default => this.fail("A mapping or sequence cannot be a key: complex keys are not supported")
+            default => this.fail(src, "A mapping or sequence cannot be a key: complex keys are not supported")
         }
     }
 
     // `<<` takes a mapping, or a sequence of mappings
-    fn check_merge(value: json.Value, pos: uint) !Error {
+    fn check_merge(src: local &[u8], value: json.Value, pos: uint) !Error {
         match value {
             Map[json.Value] as _ => return
             Array[json.Value] as list => {
                 each list as item {
-                    if !item.is_object : this.fail_at(pos, "A merge key ('<<') takes a mapping or a list of mappings")
+                    if !item.is_object : this.fail_at(src, pos, "A merge key ('<<') takes a mapping or a list of mappings")
                 }
                 return
             }
-            default => this.fail_at(pos, "A merge key ('<<') takes a mapping or a list of mappings")
+            default => this.fail_at(src, pos, "A merge key ('<<') takes a mapping or a list of mappings")
         }
     }
 
     // The mapping with its merged keys first, as PyYAML orders them; its own keys win
-    fn build_map(entries: Map[json.Value], merges: ?Array[json.Value]) json.Value {
-        this.nodes++
+    fn build_map(src: local &[u8], pos: uint, entries: Map[json.Value], merges: ?Array[json.Value]) json.Value !Error {
+        this.add_nodes(src, pos, 1) !>
         if !isset(merges) : return json.new_object(entries)
         let result = Map[json.Value]{}
         each merges as merge {

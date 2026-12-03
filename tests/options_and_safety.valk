@@ -1,0 +1,346 @@
+use yaml
+use valk.json
+
+class StrictInner {
+    host: String `yaml: "bind-host"`
+    port: uint (8080)
+}
+
+class StrictConfig {
+    name: String
+    inner: StrictInner
+    secret: String ("hidden") `yaml: "-"`
+}
+
+class CyclicNode {
+    name: String
+    next: ?CyclicNode (null)
+}
+
+class CyclicGroup {
+    title: String
+    members: Array[CyclicGroup] (.{})
+}
+
+class MapHolder {
+    int_hash: HashMap[int, String] (.{})
+    int_flat: FlatMap[int, String] (.{})
+    uint_flat: FlatMap[uint, int] (.{})
+}
+
+class AllOmit {
+    a: int (0) $tag(omitempty)
+    b: String ("") $tag(omitempty)
+    c: String ("x") `yaml: "-"`
+}
+
+class CustomPair {
+    left: String
+    right: int
+
+    + fn to_yaml() json.Value {
+        return json.new_string(this.left + "=" + this.right)
+    }
+
+    + static fn from_yaml(value: json.Value) CustomPair !yaml.Error {
+        if !value.is_string : throw .type("CustomPair must be a string", 0, 0)
+        let text = value.string
+        let idx = text.index_of_byte('=') ! throw .type("CustomPair must contain '='", 0, 0)
+        let right = text.range(idx + 1, text.length - idx - 1).to_int() ! throw .type("CustomPair right must be int", 0, 0)
+        return CustomPair { left: text.range(0, idx), right: right }
+    }
+}
+
+class CustomWrapper {
+    pair: CustomPair
+}
+
+test "DecodeOptions: DoS limits (max_depth, max_nodes, max_alias_expansions, max_input_bytes)" {
+    // max_depth
+    let ok = yaml.decode_with("[[1]]", yaml.DecodeOptions { max_depth: 4 }) ! { assert(false) return }
+    assert(ok[0][0].int == 1)
+
+    let hit_depth = false
+    yaml.decode_with("[[[1]]]", yaml.DecodeOptions { max_depth: 2 }) ! {
+        assert(E is .limit)
+        hit_depth = true
+    }
+    assert(hit_depth)
+
+    // max_nodes
+    let hit_nodes = false
+    yaml.decode_with("[1, 2, 3, 4, 5]", yaml.DecodeOptions { max_nodes: 4 }) ! {
+        assert(E is .limit)
+        hit_nodes = true
+    }
+    assert(hit_nodes)
+
+    // max_alias_expansions catches small alias DAGs early
+    let dag = "a: &a [1, 2, 3, 4]\nb: &b [*a, *a, *a, *a]\nc: [*b, *b, *b, *b]\n"
+    let hit_alias = false
+    yaml.decode_with(dag, yaml.DecodeOptions { max_alias_expansions: 20 }) ! {
+        assert(E is .limit)
+        hit_alias = true
+    }
+    assert(hit_alias)
+
+    // max_input_bytes
+    let hit_bytes = false
+    yaml.decode_with("a: 1234567890", yaml.DecodeOptions { max_input_bytes: 8 }) ! {
+        assert(E is .limit)
+        hit_bytes = true
+    }
+    assert(hit_bytes)
+
+    // Reader also enforces max_input_bytes
+    let r = yaml.Reader.new("a: 1234567890", yaml.DecodeOptions { max_input_bytes: 8 })
+    let r_hit = false
+    r.next() ! {
+        assert(E is .limit)
+        r_hit = true
+    }
+    assert(r_hit)
+}
+
+test "DecodeOptions: allow_duplicate_keys and resolve_merge_keys" {
+    // allow_duplicate_keys: true lets later keys win
+    let dup = yaml.decode_with("a: 1\nb: 2\na: 3\n", yaml.DecodeOptions { allow_duplicate_keys: true }) ! { assert(false) return }
+    assert(dup["a"].int == 3 && dup["b"].int == 2)
+
+    let fdup = yaml.decode_with("{x: 1, x: 9}", yaml.DecodeOptions { allow_duplicate_keys: true }) ! { assert(false) return }
+    assert(fdup["x"].int == 9)
+
+    // resolve_merge_keys: false treats `<<` as an ordinary mapping key
+    let nomerge = yaml.decode_with("base: &b {a: 1}\nchild:\n  <<: *b\n  c: 2\n", yaml.DecodeOptions { resolve_merge_keys: false }) ! { assert(false) return }
+    assert(nomerge["child"]["a"].is_null)
+    assert(nomerge["child"]["<<"]["a"].int == 1)
+    assert(nomerge["child"]["c"].int == 2)
+}
+
+test "DecodeOptions: deny_unknown_fields" {
+    let valid = "name: svc\ninner:\n  bind-host: 127.0.0.1\n  port: 80\n"
+    let cfg = yaml.decode_to_with[StrictConfig](valid, yaml.DecodeOptions { deny_unknown_fields: true }) ! { println(E.message) assert(false) return }
+    assert(cfg.name == "svc" && cfg.inner.host == "127.0.0.1")
+
+    // Unknown top-level field
+    let caught1 = false
+    yaml.decode_to_with[StrictConfig](valid + "extra: 1\n", yaml.DecodeOptions { deny_unknown_fields: true }) ! {
+        assert(E is .type)
+        assert(E.message == "Unknown field 'extra'")
+        caught1 = true
+    }
+    assert(caught1)
+
+    // Unknown nested field (using Valk field name instead of renamed tag)
+    let bad_nested = "name: svc\ninner:\n  bind-host: 127.0.0.1\n  host: wrong\n"
+    let caught2 = false
+    yaml.decode_to_with[StrictConfig](bad_nested, yaml.DecodeOptions { deny_unknown_fields: true }) ! {
+        assert(E is .type)
+        assert(E.message == "Unknown field 'inner.host'")
+        caught2 = true
+    }
+    assert(caught2)
+
+    // Skipped field `yaml: "-"` is rejected when deny_unknown_fields is true
+    let bad_skip = valid + "secret: injected\n"
+    let caught3 = false
+    yaml.decode_to_with[StrictConfig](bad_skip, yaml.DecodeOptions { deny_unknown_fields: true }) ! {
+        assert(E is .type)
+        assert(E.message == "Unknown field 'secret'")
+        caught3 = true
+    }
+    assert(caught3)
+}
+
+test "EncodeOptions: indent, sort_keys, explicit_start, max_depth" {
+    let obj = json.new_object()
+    obj.set("z", json.new_int(1))
+    let nested = json.new_object()
+    nested.set("b", json.new_string("  spaced\nline\n"))
+    nested.set("a", json.new_int(2))
+    obj.set("a", nested)
+
+    let text = yaml.encode_with(obj, yaml.EncodeOptions {
+        indent: 4
+        sort_keys: true
+        explicit_start: true
+    }) ! { assert(false) return }
+    assert(text.starts_with("---\na:\n    a: 2\n    b: |4\n"))
+    let back = yaml.decode(text) ! { println(E.message) assert(false) return }
+    assert(back["a"]["a"].int == 2)
+    assert(back["a"]["b"].string == "  spaced\nline\n")
+    assert(back["z"].int == 1)
+
+    // sort_keys on typed class + empty all-omitempty struct
+    let cfg = StrictConfig { name: "app", inner: StrictInner { host: "h", port: 9 } }
+    let sorted = yaml.encode_of_with(cfg, yaml.EncodeOptions { sort_keys: true }) ! { assert(false) return }
+    assert(sorted == "inner:\n  bind-host: h\n  port: 9\nname: app\n")
+
+    let empty_struct = yaml.encode_of(AllOmit{})
+    assert(empty_struct == "{}\n")
+}
+
+test "Cycle detection and depth safety in encode, encode_with, encode_of, to_value" {
+    // Cyclic json.Value map
+    let m = json.new_object()
+    m.set("name", json.new_string("loop"))
+    m.set("self", m)
+    let safe_m = yaml.encode(m)
+    assert(safe_m.contains("self: (recursion)\n"))
+
+    let err_m = false
+    yaml.encode_with(m, yaml.EncodeOptions{}) ! {
+        assert(E is .limit)
+        err_m = true
+    }
+    assert(err_m)
+
+    // encode_into rolls back output buffer on cycle error
+    let roll = ByteBuffer.new(32)
+    roll.write("keep:")
+    let err_into = false
+    yaml.encode_into(m, roll) ! {
+        assert(E is .limit)
+        err_into = true
+    }
+    assert(err_into)
+    assert(roll.to_string() == "keep:")
+
+    // Cyclic json.Value array
+    let arr = json.new_array()
+    arr.append(arr)
+    assert(yaml.encode(arr) == "- (recursion)\n")
+    let err_a = false
+    yaml.encode_with(arr, yaml.EncodeOptions{}) ! {
+        assert(E is .limit)
+        err_a = true
+    }
+    assert(err_a)
+
+    // Deeply nested json.Value
+    let deep: json.Value = json.new_int(1)
+    let i: uint = 0
+    while i < 300 {
+        let wrap = json.new_array()
+        wrap.append(deep)
+        deep = wrap
+        i++
+    }
+    let safe_deep = yaml.encode(deep)
+    assert(safe_deep.contains("(too deep)"))
+    let err_deep = false
+    yaml.encode_with(deep, yaml.EncodeOptions { max_depth: 10 }) ! {
+        assert(E is .limit)
+        err_deep = true
+    }
+    assert(err_deep)
+
+    // Cyclic typed class
+    let node = CyclicNode { name: "root" }
+    node.next = node
+    assert(yaml.encode_of(node) == "name: root\nnext: (recursion)\n")
+    let err_typed = false
+    yaml.encode_of_with(node, yaml.EncodeOptions{}) ! {
+        assert(E is .limit)
+        err_typed = true
+    }
+    assert(err_typed)
+
+    // Cyclic container inside typed class (Array[CyclicGroup])
+    let grp = CyclicGroup { title: "g" }
+    grp.members.append(grp)
+    assert(yaml.encode_of(grp) == "title: g\nmembers:\n  - (recursion)\n")
+    let err_grp = false
+    yaml.encode_of_with(grp, yaml.EncodeOptions{}) ! {
+        assert(E is .limit)
+        err_grp = true
+    }
+    assert(err_grp)
+
+    // to_value also safely handles cycles
+    let tv = yaml.to_value(grp)
+    assert(tv["members"][0].string == "(recursion)")
+}
+
+test "from_value, from_value_with, to_value, decode_all_to, encode_all_of" {
+    // Dynamic discriminator pattern without re-parsing
+    let doc = yaml.decode("kind: Server\nspec:\n  bind-host: 0.0.0.0\n  port: 443\n") ! { assert(false) return }
+    assert(doc["kind"].string == "Server")
+    let inner = yaml.from_value[StrictInner](doc["spec"]) ! { println(E.message) assert(false) return }
+    assert(inner.host == "0.0.0.0" && inner.port == 443)
+
+    let val = yaml.to_value(inner)
+    assert(val["bind-host"].string == "0.0.0.0" && val["port"].int == 443)
+
+    // from_value_with deny_unknown_fields
+    let bad = json.new_object()
+    bad.set("bind-host", json.new_string("x"))
+    bad.set("nope", json.new_int(1))
+    let denied = false
+    yaml.from_value_with[StrictInner](bad, yaml.DecodeOptions { deny_unknown_fields: true }) ! {
+        assert(E is .type)
+        assert(E.message == "Unknown field 'nope'")
+        denied = true
+    }
+    assert(denied)
+
+    // decode_all_to & encode_all_of
+    let list = Array[StrictInner]{
+        StrictInner { host: "a", port: 80 }
+        StrictInner { host: "b", port: 443 }
+    }
+    let multi = yaml.encode_all_of[StrictInner](list)
+    let back = yaml.decode_all_to[StrictInner](multi) ! { println(E.message) assert(false) return }
+    assert(back.length == 2 && back[0].host == "a" && back[1].port == 443)
+}
+
+test "HashMap[int, V], FlatMap[int, V], clean root errors, and to_yaml/from_yaml hooks" {
+    let holder = MapHolder{}
+    holder.int_hash.set(-5, "neg")
+    holder.int_hash.set(42, "ans")
+    holder.int_flat.set(2, "two")
+    holder.int_flat.set(1, "one")
+    holder.uint_flat.set(10, 100)
+
+    let text = yaml.encode_of_with(holder, yaml.EncodeOptions { sort_keys: true }) ! { println(E.message) assert(false) return }
+    let back = yaml.decode_to[MapHolder](text) ! { println(E.message) assert(false) return }
+    assert((back.int_hash.get(-5) !? "") == "neg")
+    assert((back.int_hash.get(42) !? "") == "ans")
+    assert((back.int_flat.get(1) !? "") == "one")
+    assert((back.int_flat.get(2) !? "") == "two")
+    assert((back.uint_flat.get(10) !? 0) == 100)
+
+    // Invalid integer key in FlatMap[int, V]
+    let bad_key = false
+    yaml.decode_to[MapHolder]("int_flat:\n  notint: x\n") ! {
+        assert(E is .type)
+        assert(E.message.contains("integer key"))
+        bad_key = true
+    }
+    assert(bad_key)
+
+    // Clean root error messages (not `'' should be a mapping`)
+    let root_map_err = false
+    yaml.decode_to[StrictInner]("[1, 2, 3]\n") ! {
+        assert(E is .type)
+        assert(E.message == "Document should be a mapping")
+        root_map_err = true
+    }
+    assert(root_map_err)
+
+    let root_seq_err = false
+    yaml.decode_to[Array[int]]("a: 1\n") ! {
+        assert(E is .type)
+        assert(E.message == "Document should be a sequence")
+        root_seq_err = true
+    }
+    assert(root_seq_err)
+
+    // Clean public to_yaml / from_yaml hooks
+    let w = CustomWrapper { pair: CustomPair { left: "k", right: 77 } }
+    let wt = yaml.encode_of(w)
+    assert(wt == "pair: k=77\n")
+    let wb = yaml.decode_to[CustomWrapper](wt) ! { println(E.message) assert(false) return }
+    assert(wb.pair.left == "k" && wb.pair.right == 77)
+    assert(yaml.to_value(w)["pair"].string == "k=77")
+}

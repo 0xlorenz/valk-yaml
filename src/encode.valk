@@ -1,147 +1,580 @@
+use valk.io
 use valk.json
+
+// Placement contexts for block-style encoding
+value CTX_DOC (0)
+value CTX_MAP_VAL (1)
+value CTX_SEQ_ITEM (2)
+
+// Thread-local scratch buffer reused by `encode_in` / `encode_of_in` when not reentering
+global scratch_buf: ByteBuffer (.new(256))
+global scratch_busy: bool (false)
+
+/// Streaming writer for emitting one or more YAML documents to an `io.Writer` (including a
+/// `ByteBuffer`, file, or buffered writer).
+///
+/// Writes directly into a `ByteBuffer` without copying; for any other `io.Writer`, reuses an
+/// internal scratch buffer and flushes each document with `io.write_all`.
+///
+/// ```valk
+/// let buf = ByteBuffer.new(256)
+/// let writer = yaml.Writer.new(buf)
+/// writer.write_of(first_item) ! panic("write failed")
+/// writer.write_of(second_item) ! panic("write failed")
+/// ```
++ class Writer {
+    - out: io.Writer
+    - options: EncodeOptions
+    - buf: ByteBuffer
+    - stack: Array[uint] (.{})
+    - count: uint (0)
+
+    /// Creates a streaming YAML writer targeting `out`.
+    + static fn new(out: io.Writer, options: EncodeOptions (EncodeOptions{})) Writer {
+        return Writer {
+            out: out
+            options: options
+            buf: ByteBuffer.new(256)
+        }
+    }
+
+    /// Number of documents written since creation or the last `reset()`.
+    + get documents: uint {
+        return this.count
+    }
+
+    /// Resets the document counter so the next write starts a new stream.
+    + fn reset() {
+        this.count = 0
+        this.buf.clear()
+        this.stack.clear()
+    }
+
+    /// Writes one `json.Value` document, emitting `---` between documents (or before the first when
+    /// `options.explicit_start` is true), and returns the bytes written.
+    + fn write(value: json.Value) uint !io.IoError {
+        let need_sep = this.count > 0 || this.options.explicit_start
+        this.stack.clear()
+        match this.out {
+            ByteBuffer as dest => {
+                let before = dest.length
+                if need_sep : dest.write("---\n")
+                let enc = Encoder.with_stack(dest, this.options, false, this.stack)
+                enc.write_json_value(value, 0, CTX_DOC) ! {}
+                this.stack.clear()
+                this.count++
+                return dest.length - before
+            }
+            default => {
+                this.buf.clear()
+                if need_sep : this.buf.write("---\n")
+                let enc = Encoder.with_stack(this.buf, this.options, false, this.stack)
+                enc.write_json_value(value, 0, CTX_DOC) ! {}
+                this.stack.clear()
+                io.write_all(this.out, this.buf) !>
+                this.count++
+                return this.buf.length
+            }
+        }
+    }
+
+    /// Writes one typed value `T` directly as a YAML document without building an intermediate
+    /// `json.Value` tree, and returns the bytes written.
+    + fn write_of(value: $T) uint !io.IoError {
+        let need_sep = this.count > 0 || this.options.explicit_start
+        this.stack.clear()
+        match this.out {
+            ByteBuffer as dest => {
+                let before = dest.length
+                if need_sep : dest.write("---\n")
+                let enc = Encoder.with_stack(dest, this.options, false, this.stack)
+                enc.write_typed(value, 0, CTX_DOC) ! {}
+                this.stack.clear()
+                this.count++
+                return dest.length - before
+            }
+            default => {
+                this.buf.clear()
+                if need_sep : this.buf.write("---\n")
+                let enc = Encoder.with_stack(this.buf, this.options, false, this.stack)
+                enc.write_typed(value, 0, CTX_DOC) ! {}
+                this.stack.clear()
+                io.write_all(this.out, this.buf) !>
+                this.count++
+                return this.buf.length
+            }
+        }
+    }
+}
 
 /// Writes a `json.Value` as a YAML document in block style.
 ///
 /// A string is quoted only when it has to be: when it would read back as something else, such
 /// as `"true"`, `"1.0"` or `"null"`, or holds characters that mean something in YAML. A string of
 /// several lines is written as a literal block (`|`). An empty mapping or sequence is written as
-/// `{}` or `[]`.
+/// `{}` or `[]`. Cyclic containers are written as `(recursion)` and values nested beyond the
+/// depth limit as `(too deep)`.
 ///
 /// ```valk
 /// fs.write("config.yaml", yaml.encode(document)) ! panic("%{E.message}")
 /// ```
 + fn encode(value: json.Value) String {
     let out = ByteBuffer.new(256)
-    write_document(out, value)
+    let enc = Encoder.new(out, EncodeOptions{}, false)
+    enc.write_json_value(value, 0, CTX_DOC) ! {}
     return out.into_string()
+}
+
+/// Writes a `json.Value` as YAML using custom `EncodeOptions`.
+///
+/// Throws `.limit` if `value` contains a cycle or nests deeper than `options.max_depth`.
++ fn encode_with(value: json.Value, options: EncodeOptions) String !Error {
+    let out = ByteBuffer.new(256)
+    encode_into(value, out, options) !>
+    return out.into_string()
+}
+
+/// Writes a `json.Value` directly into `out`, returning the number of bytes written.
+///
+/// Throws `.limit` on cycles or nesting deeper than `options.max_depth`, restoring `out` to its
+/// prior length on error.
++ fn encode_into(value: json.Value, out: ByteBuffer, options: EncodeOptions (EncodeOptions{})) uint !Error {
+    let before = out.length
+    if options.explicit_start : out.write("---\n")
+    let enc = Encoder.new(out, options, true)
+    enc.write_json_value(value, 0, CTX_DOC) ! {
+        out.truncate(before)
+        throw E
+    }
+    return out.length - before
+}
+
+/// Writes a `json.Value` into a fixed caller-provided byte slice `out`, returning the bytes
+/// written.
+///
+/// Throws `.limit` if `out` is too small, if `value` is cyclic, or if nesting exceeds
+/// `options.max_depth`.
++ fn encode_in(value: json.Value, out: local mut &[u8], options: EncodeOptions (EncodeOptions{})) uint !Error {
+    if scratch_busy {
+        let tmp = ByteBuffer.new(256)
+        encode_into(value, tmp, options) !>
+        return copy_to_slice(tmp, out) !>
+    }
+    scratch_busy = true
+    let tmp = scratch_buf
+    tmp.clear()
+    let written = encode_into(value, tmp, options) ! {
+        tmp.clear()
+        scratch_busy = false
+        throw E
+    }
+    let res = copy_to_slice(tmp, out) ! {
+        if tmp.size > 262_144 : tmp.shrink_capacity(4096)
+        tmp.clear()
+        scratch_busy = false
+        throw E
+    }
+    if tmp.size > 262_144 : tmp.shrink_capacity(4096)
+    tmp.clear()
+    scratch_busy = false
+    let _ = written
+    return res
+}
+
+/// Writes a `json.Value` to any `io.Writer` and returns the number of bytes written.
++ fn encode_to_writer(value: json.Value, out: io.Writer, options: EncodeOptions (EncodeOptions{})) uint !io.IoError {
+    let writer = Writer.new(out, options)
+    return writer.write(value) !>
 }
 
 /// Writes several YAML documents, with `---` between them.
 + fn encode_all(documents: Array[json.Value]) String {
     let out = ByteBuffer.new(256)
+    let enc = Encoder.new(out, EncodeOptions{}, false)
     each documents as document, index {
         if index > 0 : out.write("---\n")
-        write_document(out, document)
+        enc.reset()
+        enc.write_json_value(document, 0, CTX_DOC) ! {}
     }
     return out.into_string()
 }
 
-/// Writes a class or struct of your own as YAML, the way `json.from` would read it; a
-/// `time.DateTime` field is written as a date and time in UTC.
+/// Writes several YAML documents using custom `EncodeOptions`.
+///
+/// Throws `.limit` if any document is cyclic or nests deeper than `options.max_depth`.
++ fn encode_all_with(documents: Array[json.Value], options: EncodeOptions) String !Error {
+    let out = ByteBuffer.new(256)
+    encode_all_into(documents, out, options) !>
+    return out.into_string()
+}
+
+/// Writes several YAML documents directly into `out`, returning the number of bytes written.
++ fn encode_all_into(documents: Array[json.Value], out: ByteBuffer, options: EncodeOptions (EncodeOptions{})) uint !Error {
+    let before = out.length
+    let enc = Encoder.new(out, options, true)
+    each documents as document, index {
+        if index > 0 || options.explicit_start : out.write("---\n")
+        enc.reset()
+        enc.write_json_value(document, 0, CTX_DOC) ! {
+            out.truncate(before)
+            throw E
+        }
+    }
+    return out.length - before
+}
+
+/// Writes several YAML documents to an `io.Writer`, returning total bytes written.
++ fn encode_all_to_writer(documents: Array[json.Value], out: io.Writer, options: EncodeOptions (EncodeOptions{})) uint !io.IoError {
+    let writer = Writer.new(out, options)
+    let total: uint = 0
+    each documents as doc {
+        total += writer.write(doc) !>
+    }
+    return total
+}
+
+/// Writes a class or struct of your own directly as YAML, without allocating an intermediate
+/// `json.Value` tree. A `time.DateTime` field is written as an ISO 8601 date and time in UTC.
 ///
 /// Field tags control encoding: `$tag(yaml: "name")` (or `` `yaml: "name"` ``) renames a key,
 /// `$tag(yaml: "-")` skips a field, and `$tag(omitempty)` omits zero, empty, or null values.
+/// Cyclic values are written as `(recursion)` and values nested beyond the depth limit as
+/// `(too deep)`.
 + fn encode_of(value: $T) String {
-    return encode(value_from(value, Array[uint]{}))
+    let out = ByteBuffer.new(256)
+    let enc = Encoder.new(out, EncodeOptions{}, false)
+    enc.write_typed(value, 0, CTX_DOC) ! {}
+    return out.into_string()
 }
 
-fn write_document(out: ByteBuffer, value: json.Value) {
-    match value {
-        Map[json.Value] as object => {
-            if object.length == 0 : out.write("{}\n")
-            else : write_entries(out, object, 0, false)
-        }
-        Array[json.Value] as array => {
-            if array.length == 0 : out.write("[]\n")
-            else : write_items(out, array, 0, false)
-        }
-        String as text => {
-            // A literal block at the top needs no indent indicator
-            if is_literal_ok(text) && !needs_indent_indicator(text) {
-                write_literal(out, text, 2)
-                return
-            }
-            write_scalar(out, value)
-            out.write_byte('\n')
-        }
-        default => {
-            write_scalar(out, value)
-            out.write_byte('\n')
+/// Writes a typed value directly as YAML using custom `EncodeOptions`.
+///
+/// Throws `.limit` on cycles or nesting deeper than `options.max_depth`.
++ fn encode_of_with(value: $T, options: EncodeOptions) String !Error {
+    let out = ByteBuffer.new(256)
+    encode_of_into(value, out, options) !>
+    return out.into_string()
+}
+
+/// Writes a typed value directly into `out` without allocating an intermediate `json.Value` tree,
+/// returning the number of bytes written.
++ fn encode_of_into(value: $T, out: ByteBuffer, options: EncodeOptions (EncodeOptions{})) uint !Error {
+    let before = out.length
+    if options.explicit_start : out.write("---\n")
+    let enc = Encoder.new(out, options, true)
+    enc.write_typed(value, 0, CTX_DOC) ! {
+        out.truncate(before)
+        throw E
+    }
+    return out.length - before
+}
+
+/// Writes a typed value into a fixed caller-provided byte slice `out`, returning the bytes
+/// written.
+///
+/// Throws `.limit` if `out` is too small, if `value` is cyclic, or if nesting exceeds
+/// `options.max_depth`.
++ fn encode_of_in(value: $T, out: local mut &[u8], options: EncodeOptions (EncodeOptions{})) uint !Error {
+    if scratch_busy {
+        let tmp = ByteBuffer.new(256)
+        encode_of_into(value, tmp, options) !>
+        return copy_to_slice(tmp, out) !>
+    }
+    scratch_busy = true
+    let tmp = scratch_buf
+    tmp.clear()
+    let written = encode_of_into(value, tmp, options) ! {
+        tmp.clear()
+        scratch_busy = false
+        throw E
+    }
+    let res = copy_to_slice(tmp, out) ! {
+        if tmp.size > 262_144 : tmp.shrink_capacity(4096)
+        tmp.clear()
+        scratch_busy = false
+        throw E
+    }
+    if tmp.size > 262_144 : tmp.shrink_capacity(4096)
+    tmp.clear()
+    scratch_busy = false
+    let _ = written
+    return res
+}
+
+/// Writes a typed value directly to an `io.Writer`, returning the number of bytes written.
++ fn encode_of_to_writer(value: $T, out: io.Writer, options: EncodeOptions (EncodeOptions{})) uint !io.IoError {
+    let writer = Writer.new(out, options)
+    return writer.write_of(value) !>
+}
+
+/// Writes an array of typed values as a multi-document YAML stream separated by `---`.
++ fn encode_all_of[T](items: Array[T]) String {
+    let out = ByteBuffer.new(256)
+    let enc = Encoder.new(out, EncodeOptions{}, false)
+    each items as item, index {
+        if index > 0 : out.write("---\n")
+        enc.reset()
+        enc.write_typed(item, 0, CTX_DOC) ! {}
+    }
+    return out.into_string()
+}
+
+/// Writes an array of typed values as a multi-document YAML stream using custom `EncodeOptions`.
++ fn encode_all_of_with[T](items: Array[T], options: EncodeOptions) String !Error {
+    let out = ByteBuffer.new(256)
+    encode_all_of_into[T](items, out, options) !>
+    return out.into_string()
+}
+
+/// Writes an array of typed values as a multi-document YAML stream directly into `out`, returning
+/// the number of bytes written.
++ fn encode_all_of_into[T](items: Array[T], out: ByteBuffer, options: EncodeOptions (EncodeOptions{})) uint !Error {
+    let before = out.length
+    let enc = Encoder.new(out, options, true)
+    each items as item, index {
+        if index > 0 || options.explicit_start : out.write("---\n")
+        enc.reset()
+        enc.write_typed(item, 0, CTX_DOC) ! {
+            out.truncate(before)
+            throw E
         }
     }
+    return out.length - before
 }
 
-// The keys of a mapping at `indent`; with `inline` the first one goes on the current line
-fn write_entries(out: ByteBuffer, object: Map[json.Value], indent: uint, inline: bool) {
-    let first = true
-    each object as value, key {
-        if !first || !inline : out.fill(' ', indent)
-        first = false
-        write_string(out, key)
-        out.write_byte(':')
+/// Writes an array of typed values as a multi-document YAML stream to an `io.Writer`, returning
+/// total bytes written.
++ fn encode_all_of_to_writer[T](items: Array[T], out: io.Writer, options: EncodeOptions (EncodeOptions{})) uint !io.IoError {
+    let writer = Writer.new(out, options)
+    let total: uint = 0
+    each items as item {
+        total += writer.write_of(item) !>
+    }
+    return total
+}
+
+fn copy_to_slice(src: ByteBuffer, out: local mut &[u8]) uint !Error {
+    let n = src.length
+    if n > out.length : throw .limit("Output buffer is too small", 0, 0)
+    let i: uint = 0
+    while i < n {
+        out[i] = src[i]
+        i++
+    }
+    return n
+}
+
+fn container_identity(value: $T) uint {
+    #if T.$is_pointer
+    return value.@cast(ptr).@cast(uint)
+    #else
+    return 0
+    #end
+}
+
+class Encoder {
+    out: ByteBuffer
+    step: uint (2)
+    sort_keys: bool (false)
+    max_depth: uint (MAX_DEPTH_DEFAULT)
+    strict: bool (false)
+    depth: uint (0)
+    stack: Array[uint]
+
+    static fn new(out: ByteBuffer, options: EncodeOptions, strict: bool) Encoder {
+        return Encoder {
+            out: out
+            step: effective_encode_indent(options.indent)
+            sort_keys: options.sort_keys
+            max_depth: effective_encode_depth(options.max_depth)
+            strict: strict
+            stack: Array[uint]{}
+        }
+    }
+
+    static fn with_stack(out: ByteBuffer, options: EncodeOptions, strict: bool, stack: Array[uint]) Encoder {
+        return Encoder {
+            out: out
+            step: effective_encode_indent(options.indent)
+            sort_keys: options.sort_keys
+            max_depth: effective_encode_depth(options.max_depth)
+            strict: strict
+            stack: stack
+        }
+    }
+
+    fn reset() {
+        this.depth = 0
+        this.stack.clear()
+    }
+
+    // Returns 0 = ok, 1 = cycle marker, 2 = depth marker. Throws `.limit` in strict mode.
+    fn enter_container(node_id: uint) u8 !Error {
+        if node_id != 0 && this.stack.contains(node_id) {
+            if this.strict : throw .limit("Cyclic value cannot be encoded", 0, 0)
+            return 1
+        }
+        if this.depth >= this.max_depth {
+            if this.strict : throw .limit("Values nest deeper than " + this.max_depth + " levels", 0, 0)
+            return 2
+        }
+        this.depth++
+        if node_id != 0 : this.stack.append(node_id)
+        return 0
+    }
+
+    fn leave_container(node_id: uint) {
+        if node_id != 0 : this.stack.pop_last() _
+        if this.depth > 0 : this.depth--
+    }
+
+    fn write_guard_marker(guard: u8, ctx: u8) {
+        let marker = guard == 1 ? "(recursion)" : "(too deep)"
+        if ctx != CTX_DOC : this.out.write_byte(' ')
+        write_string(this.out, marker)
+        this.out.write_byte('\n')
+    }
+
+    fn write_empty_map(ctx: u8) {
+        if ctx == CTX_DOC : this.out.write("{}\n")
+        else : this.out.write(" {}\n")
+    }
+
+    fn write_empty_seq(ctx: u8) {
+        if ctx == CTX_DOC : this.out.write("[]\n")
+        else : this.out.write(" []\n")
+    }
+
+    fn write_scalar_null(ctx: u8) {
+        if ctx != CTX_DOC : this.out.write_byte(' ')
+        this.out.write("null\n")
+    }
+
+    fn write_scalar_str(text: String, indent: uint, ctx: u8) {
+        if ctx == CTX_DOC {
+            if is_literal_ok(text) && !needs_indent_indicator(text) {
+                write_literal(this.out, text, this.step, this.step)
+                return
+            }
+            write_string(this.out, text)
+            this.out.write_byte('\n')
+            return
+        }
+        if is_literal_ok(text) {
+            this.out.write_byte(' ')
+            write_literal(this.out, text, indent + this.step, this.step)
+            return
+        }
+        this.out.write_byte(' ')
+        write_string(this.out, text)
+        this.out.write_byte('\n')
+    }
+
+    fn write_json_value(value: json.Value, indent: uint, ctx: u8) !Error {
         match value {
-            Map[json.Value] as child => {
-                if child.length == 0 {
-                    out.write(" {}\n")
-                } else {
-                    out.write_byte('\n')
-                    write_entries(out, child, indent + 2, false)
-                }
+            Map[json.Value] as object => {
+                this.write_json_map(object, indent, ctx) !>
             }
             Array[json.Value] as array => {
-                if array.length == 0 {
-                    out.write(" []\n")
-                } else {
-                    out.write_byte('\n')
-                    write_items(out, array, indent + 2, false)
-                }
+                this.write_json_array(array, indent, ctx) !>
             }
-            default => write_inline(out, value, indent)
-        }
-    }
-}
-
-// The items of a sequence, their `-` at `indent`
-fn write_items(out: ByteBuffer, array: Array[json.Value], indent: uint, inline: bool) {
-    each array as item, index {
-        if index > 0 || !inline : out.fill(' ', indent)
-        out.write_byte('-')
-        match item {
-            Map[json.Value] as object => {
-                if object.length == 0 {
-                    out.write(" {}\n")
-                } else {
-                    out.write_byte(' ')
-                    write_entries(out, object, indent + 2, true)
-                }
+            String as text => {
+                this.write_scalar_str(text, indent, ctx)
             }
-            Array[json.Value] as nested => {
-                if nested.length == 0 {
-                    out.write(" []\n")
-                } else {
-                    out.write_byte(' ')
-                    write_items(out, nested, indent + 2, true)
-                }
+            int as number => {
+                if ctx != CTX_DOC : this.out.write_byte(' ')
+                this.out.write_int_ascii(number)
+                this.out.write_byte('\n')
             }
-            default => write_inline(out, item, indent)
-        }
-    }
-}
-
-// A scalar after `key:` or `-`, whose collection is at `indent`
-fn write_inline(out: ByteBuffer, value: json.Value, indent: uint) {
-    match value {
-        String as text => {
-            if is_literal_ok(text) {
-                out.write_byte(' ')
-                write_literal(out, text, indent + 2)
-                return
+            float as number => {
+                if ctx != CTX_DOC : this.out.write_byte(' ')
+                write_float(this.out, number)
+                this.out.write_byte('\n')
+            }
+            bool as yes => {
+                if ctx != CTX_DOC : this.out.write_byte(' ')
+                this.out.write(yes ? "true\n" : "false\n")
+            }
+            default => {
+                this.write_scalar_null(ctx)
             }
         }
-        default => {}
     }
-    out.write_byte(' ')
-    write_scalar(out, value)
-    out.write_byte('\n')
-}
 
-fn write_scalar(out: ByteBuffer, value: json.Value) {
-    match value {
-        String as text => write_string(out, text)
-        int as number => out.write_int_ascii(number)
-        float as number => write_float(out, number)
-        bool as yes => out.write(yes ? "true" : "false")
-        default => out.write("null")
+    fn write_json_map(object: Map[json.Value], indent: uint, ctx: u8) !Error {
+        let node_id = container_identity(object)
+        let guard = this.enter_container(node_id) !>
+        if guard != 0 {
+            this.write_guard_marker(guard, ctx)
+            return
+        }
+        if object.length == 0 {
+            this.write_empty_map(ctx)
+            this.leave_container(node_id)
+            return
+        }
+        let child_indent = indent
+        let inline = false
+        if ctx == CTX_MAP_VAL {
+            this.out.write_byte('\n')
+            child_indent = indent + this.step
+        } else if ctx == CTX_SEQ_ITEM {
+            this.out.write_byte(' ')
+            child_indent = indent + 2
+            inline = true
+        }
+        if this.sort_keys {
+            let keys = Array[String]{}
+            each object as _, key : keys.append(key)
+            keys.sort()
+            each keys as key, index {
+                if index > 0 || !inline : this.out.fill(' ', child_indent)
+                write_string(this.out, key)
+                this.out.write_byte(':')
+                let child = object.get(key) !? null
+                this.write_json_value(child, child_indent, CTX_MAP_VAL) !>
+            }
+        } else {
+            let first = true
+            each object as child, key {
+                if !first || !inline : this.out.fill(' ', child_indent)
+                first = false
+                write_string(this.out, key)
+                this.out.write_byte(':')
+                this.write_json_value(child, child_indent, CTX_MAP_VAL) !>
+            }
+        }
+        this.leave_container(node_id)
+    }
+
+    fn write_json_array(array: Array[json.Value], indent: uint, ctx: u8) !Error {
+        let node_id = container_identity(array)
+        let guard = this.enter_container(node_id) !>
+        if guard != 0 {
+            this.write_guard_marker(guard, ctx)
+            return
+        }
+        if array.length == 0 {
+            this.write_empty_seq(ctx)
+            this.leave_container(node_id)
+            return
+        }
+        let child_indent = indent
+        let inline = false
+        if ctx == CTX_MAP_VAL {
+            this.out.write_byte('\n')
+            child_indent = indent + this.step
+        } else if ctx == CTX_SEQ_ITEM {
+            this.out.write_byte(' ')
+            child_indent = indent + 2
+            inline = true
+        }
+        each array as item, index {
+            if index > 0 || !inline : this.out.fill(' ', child_indent)
+            this.out.write_byte('-')
+            this.write_json_value(item, child_indent, CTX_SEQ_ITEM) !>
+        }
+        this.leave_container(node_id)
     }
 }
 
@@ -162,16 +595,35 @@ fn write_float(out: ByteBuffer, number: float) {
         let ch = out[i]
         if ch == '.' : has_dot = true
         if ch == 'e' {
-            // `1.0e+20`, which YAML 1.1 readers want: rare, so done the slow way
-            let text = out.range(start, out.length - start)
+            // `1.0e+20`, which YAML 1.1 readers want, without heap allocations
+            let flen = out.length - start
+            let epos = i - start
+            let tmp = [u8]{ 0 x 64 }
+            if flen <= 64 {
+                let k: uint = 0
+                while k < flen {
+                    tmp[k] = out[start + k]
+                    k++
+                }
+                out.truncate(start)
+                out.write(tmp.view(0, epos))
+                if !has_dot : out.write(".0")
+                out.write_byte('e')
+                if epos + 1 < flen {
+                    if tmp[epos + 1] != '-' && tmp[epos + 1] != '+' : out.write_byte('+')
+                    out.write(tmp.view(epos + 1, flen - epos - 1))
+                }
+                return
+            }
+            let text = out.range(start, flen)
             out.truncate(start)
-            let mantissa = text.range(0, i - start)
-            out.write(mantissa)
+            out.write(text.view(0, epos))
             if !has_dot : out.write(".0")
             out.write_byte('e')
-            let exponent = text.range(i - start + 1, text.length - (i - start) - 1)
-            if exponent[0] != '-' && exponent[0] != '+' : out.write_byte('+')
-            out.write(exponent)
+            if epos + 1 < flen {
+                if text[epos + 1] != '-' && text[epos + 1] != '+' : out.write_byte('+')
+                out.write(text.view(epos + 1, flen - epos - 1))
+            }
             return
         }
         i++
@@ -181,9 +633,9 @@ fn write_float(out: ByteBuffer, number: float) {
 }
 
 // `|`, `|-` or `|+` and the lines of `text`, indented to `indent`
-fn write_literal(out: ByteBuffer, text: String, indent: uint) {
+fn write_literal(out: ByteBuffer, text: String, indent: uint, step: uint) {
     out.write_byte('|')
-    if needs_indent_indicator(text) : out.write_byte('2')
+    if needs_indent_indicator(text) : out.write_byte(('0'.to(uint) + step).to(u8))
     let end = text.length
     let trailing: uint = 0
     while trailing < end && text[end - trailing - 1] == '\n' : trailing++
@@ -216,10 +668,12 @@ fn is_literal_ok(text: String) bool {
         let ch = text[i]
         if ch < 0x20 && ch != '\n' && ch != '\t' : return false
         if ch == 0x7f : return false
-        // NEL, LS and PS are line breaks to YAML 1.1 readers
-        if ch == 0xc2 && text[i + 1] == 0x85 : return false
-        if ch == 0xe2 && text[i + 1] == 0x80 && (text[i + 2] == 0xa8 || text[i + 2] == 0xa9) : return false
-        if ch == 0xef && text[i + 1] == 0xbb && text[i + 2] == 0xbf : return false
+        // C1 control characters U+0080..U+009F (including NEL U+0085) are non-printable in YAML 1.2
+        if ch == 0xc2 && i + 1 < n && text[i + 1] >= 0x80 && text[i + 1] <= 0x9f : return false
+        // LS (U+2028) and PS (U+2029) are line breaks to YAML 1.1 readers
+        if ch == 0xe2 && i + 2 < n && text[i + 1] == 0x80 && (text[i + 2] == 0xa8 || text[i + 2] == 0xa9) : return false
+        // UTF-8 BOM (U+FEFF)
+        if ch == 0xef && i + 2 < n && text[i + 1] == 0xbb && text[i + 2] == 0xbf : return false
         if ch != '\n' : has_text = true
         i++
     }
@@ -245,33 +699,92 @@ fn write_string(out: ByteBuffer, text: String) {
     let i: uint = 0
     while i < n {
         let ch = text[i]
-        let escape = ""
-        let skip: uint = 1
-        if ch == '"' : escape = "\\\""
-        else if ch == '\\' : escape = "\\\\"
-        else if ch == '\n' : escape = "\\n"
-        else if ch == '\t' : escape = "\\t"
-        else if ch == '\r' : escape = "\\r"
-        else if ch == 0 : escape = "\\0"
-        else if ch == 27 : escape = "\\e"
-        else if ch < 0x20 || ch == 0x7f : escape = "\\x" + hex_digit(ch >> 4).to_ascii_string() + hex_digit(ch & 0x0f).to_ascii_string()
-        else if ch == 0xc2 && text[i + 1] == 0x85 {
-            escape = "\\N"
-            skip = 2
-        } else if ch == 0xe2 && text[i + 1] == 0x80 && text[i + 2] == 0xa8 {
-            escape = "\\L"
-            skip = 3
-        } else if ch == 0xe2 && text[i + 1] == 0x80 && text[i + 2] == 0xa9 {
-            escape = "\\P"
-            skip = 3
-        } else if ch == 0xef && text[i + 1] == 0xbb && text[i + 2] == 0xbf {
-            escape = "\\ufeff"
-            skip = 3
-        }
-        if escape.length > 0 {
+        if ch == '"' {
             out.write(text.view(run, i - run))
-            out.write(escape)
-            i += skip
+            out.write("\\\"")
+            i++
+            run = i
+            continue
+        }
+        if ch == '\\' {
+            out.write(text.view(run, i - run))
+            out.write("\\\\")
+            i++
+            run = i
+            continue
+        }
+        if ch == '\n' {
+            out.write(text.view(run, i - run))
+            out.write("\\n")
+            i++
+            run = i
+            continue
+        }
+        if ch == '\t' {
+            out.write(text.view(run, i - run))
+            out.write("\\t")
+            i++
+            run = i
+            continue
+        }
+        if ch == '\r' {
+            out.write(text.view(run, i - run))
+            out.write("\\r")
+            i++
+            run = i
+            continue
+        }
+        if ch == 0 {
+            out.write(text.view(run, i - run))
+            out.write("\\0")
+            i++
+            run = i
+            continue
+        }
+        if ch == 27 {
+            out.write(text.view(run, i - run))
+            out.write("\\e")
+            i++
+            run = i
+            continue
+        }
+        if ch < 0x20 || ch == 0x7f {
+            out.write(text.view(run, i - run))
+            out.write("\\x")
+            out.write_byte(hex_digit(ch >> 4))
+            out.write_byte(hex_digit(ch & 0x0f))
+            i++
+            run = i
+            continue
+        }
+        if ch == 0xc2 && i + 1 < n {
+            let b2 = text[i + 1]
+            if b2 >= 0x80 && b2 <= 0x9f {
+                out.write(text.view(run, i - run))
+                if b2 == 0x85 {
+                    out.write("\\N")
+                } else {
+                    out.write("\\x")
+                    out.write_byte(hex_digit(b2 >> 4))
+                    out.write_byte(hex_digit(b2 & 0x0f))
+                }
+                i += 2
+                run = i
+                continue
+            }
+        } else if ch == 0xe2 && i + 2 < n && text[i + 1] == 0x80 {
+            let b3 = text[i + 2]
+            if b3 == 0xa8 || b3 == 0xa9 {
+                out.write(text.view(run, i - run))
+                out.write(b3 == 0xa8 ? "\\L" : "\\P")
+                i += 3
+                run = i
+                continue
+            }
+        } else if ch == 0xef && i + 2 < n && text[i + 1] == 0xbb && text[i + 2] == 0xbf {
+            out.write(text.view(run, i - run))
+            out.write("\\ufeff")
+            i += 3
             run = i
             continue
         }
@@ -295,17 +808,17 @@ fn is_plain_ok(text: String) bool {
     if first == ' ' || first == '\t' || last == ' ' || last == '\t' || last == ':' : return false
     if is_indicator(first) : return false
     if text.starts_with("...") || text == "<<" : return false
-    if !resolve_plain(text).is_string : return false
+    if is_core_non_string(text) : return false
     if is_yaml11_word(text) || is_yaml11_number(text) : return false
     let i: uint = 0
     while i < n {
         let ch = text[i]
         if ch < 0x20 || ch == 0x7f : return false
-        if ch == ':' && text[i + 1] == ' ' : return false
-        if ch == ' ' && text[i + 1] == '#' : return false
-        if ch == 0xc2 && text[i + 1] == 0x85 : return false
-        if ch == 0xe2 && text[i + 1] == 0x80 && (text[i + 2] == 0xa8 || text[i + 2] == 0xa9) : return false
-        if ch == 0xef && text[i + 1] == 0xbb && text[i + 2] == 0xbf : return false
+        if ch == ':' && i + 1 < n && text[i + 1] == ' ' : return false
+        if ch == ' ' && i + 1 < n && text[i + 1] == '#' : return false
+        if ch == 0xc2 && i + 1 < n && text[i + 1] >= 0x80 && text[i + 1] <= 0x9f : return false
+        if ch == 0xe2 && i + 2 < n && text[i + 1] == 0x80 && (text[i + 2] == 0xa8 || text[i + 2] == 0xa9) : return false
+        if ch == 0xef && i + 2 < n && text[i + 1] == 0xbb && text[i + 2] == 0xbf : return false
         i++
     }
     return true
@@ -329,8 +842,10 @@ fn is_yaml11_word(text: String) bool {
 // Numbers and dates to YAML 1.1: `1_000`, `0b101`, `012`, `1:30`, `1.`, `2001-12-14`
 fn is_yaml11_number(text: String) bool {
     let n = text.length
+    if n == 0 : return false
     let i: uint = (text[0] == '+' || text[0] == '-') ? 1 : 0
-    if text[i] == '0' && (text[i + 1] == 'b' || text[i + 1] == 'x') && n > i + 2 {
+    if i >= n : return false
+    if text[i] == '0' && i + 2 < n && (text[i + 1] == 'b' || text[i + 1] == 'x') {
         let binary = text[i + 1] == 'b'
         i += 2
         while i < n {

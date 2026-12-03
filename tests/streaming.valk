@@ -1,0 +1,250 @@
+use yaml
+use valk.io
+use valk.json
+
+class StreamItem {
+    id: uint
+    name: String
+    active: bool (true)
+}
+
+// Custom io.Writer that writes at most `chunk` bytes per write call (tests short-write handling)
+class ChunkWriter is io.Writer {
+    buf: ByteBuffer
+    chunk: uint (7)
+    fail_after: uint (0)
+    writes: uint (0)
+
+    + fn write(data: local &[u8]) uint !io.IoError {
+        if this.fail_after > 0 && this.writes >= this.fail_after : throw .write
+        this.writes++
+        let n = data.length
+        if this.chunk > 0 && n > this.chunk : n = this.chunk
+        this.buf.write(data.view(0, n))
+        return n
+    }
+}
+
+test "Zero-copy decode_bytes on non-null-terminated slices and ByteBuffer" {
+    // Sub-slice inside a larger buffer with non-NUL trailing bytes
+    let buf = ByteBuffer.new(64)
+    buf.write("PREFIXa: 12\nb: [1, 2]\nSUFFIX")
+    let sub = buf.view(6, 16) // "a: 12\nb: [1, 2]\n"
+    let doc = yaml.decode_bytes(sub) ! { println(E.message) assert(false) return }
+    assert(doc["a"].int == 12)
+    assert(doc["b"][0].int == 1 && doc["b"][1].int == 2)
+
+    // Stack byte array without trailing NUL
+    let raw = [u8]{ 'k', ':', ' ', 'v', 'a', 'l' }
+    let doc2 = yaml.decode_bytes(raw) ! { println(E.message) assert(false) return }
+    assert(doc2["k"].string == "val")
+
+    // Mutate buffer after decode_bytes to verify decoded Strings are independent copies
+    buf[6] = 'X'
+    buf[10] = '9'
+    assert(doc["a"].int == 12)
+
+    // With UTF-8 BOM
+    let bom_buf = ByteBuffer.new(32)
+    bom_buf.write("\xef\xbb\xbfhello: world\n")
+    let doc3 = yaml.decode_bytes(bom_buf) ! { println(E.message) assert(false) return }
+    assert(doc3["hello"].string == "world")
+}
+
+test "decode_all_bytes, decode_bytes_to, and decode_all_bytes_to" {
+    let buf = ByteBuffer.new(128)
+    buf.write("id: 1\nname: one\n---\nid: 2\nname: two\nactive: false\n")
+
+    let docs = yaml.decode_all_bytes(buf) ! { println(E.message) assert(false) return }
+    assert(docs.length == 2)
+    assert(docs[0]["id"].int == 1)
+    assert(docs[1]["name"].string == "two")
+
+    let one = yaml.decode_bytes_to[StreamItem](buf.view(0, 16)) ! { println(E.message) assert(false) return }
+    assert(one.id == 1 && one.name == "one" && one.active)
+
+    let items = yaml.decode_all_bytes_to[StreamItem](buf) ! { println(E.message) assert(false) return }
+    assert(items.length == 2)
+    assert(items[0].id == 1 && items[0].active)
+    assert(items[1].id == 2 && items[1].name == "two" && !items[1].active)
+}
+
+test "Streaming Reader handles null docs, empty streams, directives, reset, and next_to" {
+    // Empty stream
+    let empty = yaml.Reader.new("# just a comment\n")
+    let d0 = empty.next() ! { assert(false) return }
+    assert(!isset(d0))
+    assert(empty.done)
+
+    // Stream containing explicit null documents (must NOT stop early!)
+    let stream = "---\nnull\n---\nid: 1\nname: alpha\n---\n~\n---\nid: 2\nname: beta\n...\n"
+    let r = yaml.Reader.new(stream)
+    assert(!r.done)
+
+    let a = r.next() ! { println(E.message) assert(false) return }
+    assert(isset(a))
+    if isset(a) {
+        assert(a.index == 0)
+        assert(a.value.is_null)
+    }
+
+    let b = r.next() ! { println(E.message) assert(false) return }
+    assert(isset(b))
+    if isset(b) {
+        assert(b.index == 1)
+        assert(b.value["name"].string == "alpha")
+    }
+
+    let c = r.next() ! { println(E.message) assert(false) return }
+    assert(isset(c))
+    if isset(c) {
+        assert(c.index == 2)
+        assert(c.value.is_null)
+    }
+
+    let d = r.next() ! { println(E.message) assert(false) return }
+    assert(isset(d))
+    if isset(d) {
+        assert(d.index == 3)
+        assert(d.value["id"].int == 2)
+    }
+
+    let end = r.next() ! { assert(false) return }
+    assert(!isset(end))
+    assert(r.done)
+
+    // Reset replays from the start reusing internal buffers
+    r.reset()
+    assert(!r.done)
+    let again = r.next() ! { assert(false) return }
+    assert(isset(again))
+    if isset(again) : assert(again.index == 0 && again.value.is_null)
+
+    // Reader.from_bytes with typed next_to[T]
+    let typed_buf = ByteBuffer.new(128)
+    typed_buf.write("id: 10\nname: first\n---\nid: 20\nname: second\nactive: false\n")
+    let tr = yaml.Reader.from_bytes(typed_buf.view())
+    let t1 = tr.next_to[StreamItem]() ! { println(E.message) assert(false) return }
+    assert(isset(t1))
+    if isset(t1) : assert(t1.id == 10 && t1.name == "first" && t1.active)
+    let t2 = tr.next_to[StreamItem]() ! { println(E.message) assert(false) return }
+    assert(isset(t2))
+    if isset(t2) : assert(t2.id == 20 && t2.name == "second" && !t2.active)
+    let t3 = tr.next_to[StreamItem]() ! { assert(false) return }
+    assert(!isset(t3))
+    assert(tr.done)
+}
+
+test "Buffer-reusing encode_into, encode_all_into, encode_of_into, encode_all_of_into" {
+    let out = ByteBuffer.new(64)
+    out.write("# header\n")
+    let doc = json.new_object()
+    doc.set("k", json.new_int(7))
+    let n = yaml.encode_into(doc, out) ! { assert(false) return }
+    assert(n == 5)
+    assert(out.to_string() == "# header\nk: 7\n")
+
+    out.clear()
+    let item = StreamItem { id: 3, name: "gamma", active: false }
+    let n2 = yaml.encode_of_into(item, out) ! { assert(false) return }
+    assert(n2 == out.length)
+    assert(out.to_string() == "id: 3\nname: gamma\nactive: false\n")
+
+    out.clear()
+    let items = Array[StreamItem]{
+        StreamItem { id: 1, name: "a" }
+        StreamItem { id: 2, name: "b", active: false }
+    }
+    let n3 = yaml.encode_all_of_into[StreamItem](items, out) ! { assert(false) return }
+    assert(n3 == out.length)
+    let back = yaml.decode_all_bytes_to[StreamItem](out) ! { println(E.message) assert(false) return }
+    assert(back.length == 2 && back[0].name == "a" && back[1].id == 2 && !back[1].active)
+
+    out.clear()
+    let docs = Array[json.Value]{ json.new_int(1), json.new_string("hi") }
+    let n4 = yaml.encode_all_into(docs, out, yaml.EncodeOptions { explicit_start: true }) ! { assert(false) return }
+    assert(n4 == out.length)
+    assert(out.to_string() == "---\n1\n---\nhi\n")
+}
+
+test "Fixed-slice encode_in and encode_of_in" {
+    let doc = json.new_object()
+    doc.set("a", json.new_int(1))
+    let buf = [u8]{ 0 x 32 }
+    let n = yaml.encode_in(doc, buf) ! { assert(false) return }
+    assert(n == 5)
+    assert(buf.view(0, n).to_string() == "a: 1\n")
+
+    // Exact-size buffer succeeds
+    let exact = [u8]{ 0 x 5 }
+    let n2 = yaml.encode_in(doc, exact) ! { assert(false) return }
+    assert(n2 == 5)
+
+    // Too-small buffer throws .limit
+    let tiny = [u8]{ 0 x 4 }
+    let failed = false
+    yaml.encode_in(doc, tiny) ! {
+        assert(E is .limit)
+        failed = true
+    }
+    assert(failed)
+
+    // Typed encode_of_in
+    let item = StreamItem { id: 9, name: "ok" }
+    let tbuf = [u8]{ 0 x 64 }
+    let tn = yaml.encode_of_in(item, tbuf) ! { assert(false) return }
+    assert(tbuf.view(0, tn).to_string() == "id: 9\nname: ok\nactive: true\n")
+
+    let too_small = [u8]{ 0 x 5 }
+    let tfailed = false
+    yaml.encode_of_in(item, too_small) ! {
+        assert(E is .limit)
+        tfailed = true
+    }
+    assert(tfailed)
+}
+
+test "Streaming Writer and encode_*_to_writer with ByteBuffer and short-writing io.Writer" {
+    // Directly to ByteBuffer
+    let b = ByteBuffer.new(64)
+    let w = yaml.Writer.new(b)
+    let c1 = w.write(json.new_int(1)) ! { assert(false) return }
+    let c2 = w.write_of(StreamItem { id: 2, name: "two" }) ! { assert(false) return }
+    assert(w.documents == 2)
+    assert(c1 + c2 == b.length)
+    assert(b.to_string() == "1\n---\nid: 2\nname: two\nactive: true\n")
+
+    // Reset starts a new stream without leading ---
+    b.clear()
+    w.reset()
+    assert(w.documents == 0)
+    w.write(json.new_string("fresh")) ! { assert(false) return }
+    assert(b.to_string() == "fresh\n")
+
+    // Short-writing custom io.Writer
+    let cw = ChunkWriter { buf: ByteBuffer.new(64), chunk: 3 }
+    let sw = yaml.Writer.new(cw, yaml.EncodeOptions { explicit_start: true })
+    sw.write_of(StreamItem { id: 1, name: "x" }) ! { assert(false) return }
+    sw.write_of(StreamItem { id: 2, name: "y" }) ! { assert(false) return }
+    assert(sw.documents == 2)
+    assert(cw.writes > 2)
+    let parsed = yaml.decode_all_bytes_to[StreamItem](cw.buf) ! { println(E.message) assert(false) return }
+    assert(parsed.length == 2 && parsed[0].id == 1 && parsed[1].name == "y")
+
+    // encode_to_writer / encode_of_to_writer / encode_all_to_writer / encode_all_of_to_writer
+    let cw2 = ChunkWriter { buf: ByteBuffer.new(64), chunk: 5 }
+    yaml.encode_to_writer(json.new_string("abc"), cw2) ! { assert(false) return }
+    assert(cw2.buf.to_string() == "abc\n")
+
+    let cw3 = ChunkWriter { buf: ByteBuffer.new(64), chunk: 5 }
+    yaml.encode_of_to_writer(StreamItem { id: 5, name: "five" }, cw3) ! { assert(false) return }
+    assert(cw3.buf.to_string() == "id: 5\nname: five\nactive: true\n")
+
+    // Failing io.Writer propagates IoError
+    let fail_w = ChunkWriter { buf: ByteBuffer.new(16), chunk: 4, fail_after: 1 }
+    let io_failed = false
+    yaml.encode_of_to_writer(StreamItem { id: 1, name: "long name here" }, fail_w) ! {
+        io_failed = true
+    }
+    assert(io_failed)
+}
