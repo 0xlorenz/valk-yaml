@@ -531,7 +531,7 @@ class Encoder {
                 if index > 0 || !inline : this.out.fill(' ', child_indent)
                 write_string(this.out, key)
                 this.out.write_byte(':')
-                let child = object.get(key) !? null
+                let child = object.get(key) ! null
                 this.write_json_value(child, child_indent, CTX_MAP_VAL) !>
             }
         } else {

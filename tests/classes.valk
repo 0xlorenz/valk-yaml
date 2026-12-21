@@ -38,7 +38,7 @@ servers:
     assert(settings.debug)
     assert(settings.ratio == 2.0)
     assert(settings.tags.length == 2 && settings.tags[1] == "api")
-    assert((settings.limits.get("jobs") !? 0) == 3)
+    assert((settings.limits.get("jobs") ! 0) == 3)
     assert(!isset(settings.note))
     assert(settings.server.host == "127.0.0.1")
     assert(settings.server.port == 9000)
@@ -91,7 +91,7 @@ days: [2002-12-14, 2002-12-15T10:00:00Z]
 
     assert(event.at.year() == 2001 && event.at.day() == 15 && event.at.hour() == 2 && event.at.minute() == 59)
     assert(event.at.microsecond() == 100000)
-    let until = event.until ?! { assert(false) return }
+    let until = event.until ?? { assert(false) return }
     assert(until.hour() == 2)
     assert(event.days.length == 2 && event.days[1].hour() == 10)
 

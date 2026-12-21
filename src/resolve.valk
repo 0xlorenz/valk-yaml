@@ -47,7 +47,7 @@ extend Parser {
             return this.parse_strict_float(src, text, kind) !>
         }
         if tag == TAG_BINARY {
-            let decoded = decode_base64_yaml(text) ?! this.fail_type(src, "Invalid base64 in !!binary value")
+            let decoded = decode_base64_yaml(text) ?? this.fail_type(src, "Invalid base64 in !!binary value")
             return decoded
         }
         if is_seq_tag(tag) || is_map_tag(tag) : this.fail_type(src, "A scalar cannot have the tag '" + tag + "'")
@@ -71,9 +71,9 @@ extend Parser {
     }
 
     fn parse_strict_float(src: local &[u8], text: String, kind: u8) float !Error {
-        if kind == NUM_INF : return "inf".to_float() !? 0.0
-        if kind == NUM_NEG_INF : return "-inf".to_float() !? 0.0
-        if kind == NUM_NAN : return "nan".to_float() !? 0.0
+        if kind == NUM_INF : return "inf".to_float() ! 0.0
+        if kind == NUM_NEG_INF : return "-inf".to_float() ! 0.0
+        if kind == NUM_NAN : return "nan".to_float() ! 0.0
         if kind == NUM_HEX || kind == NUM_OCTAL {
             let digits = text.range(2, text.length - 2)
             let number: uint = 0
@@ -195,7 +195,7 @@ fn number_kind(t: String) u8 {
 
 fn number_value(text: String, kind: u8) json.Value {
     if kind == NUM_INT {
-        let number = text.to_int() ! return text.to_float() !? 0.0
+        let number = text.to_int() ! return text.to_float() ! 0.0
         return number
     }
     if kind == NUM_HEX || kind == NUM_OCTAL {
@@ -206,10 +206,10 @@ fn number_value(text: String, kind: u8) json.Value {
         if number > int.$max.to(uint) : return number.to(float)
         return number.to(int)
     }
-    if kind == NUM_INF : return "inf".to_float() !? 0.0
-    if kind == NUM_NEG_INF : return "-inf".to_float() !? 0.0
-    if kind == NUM_NAN : return "nan".to_float() !? 0.0
-    return text.to_float() !? 0.0
+    if kind == NUM_INF : return "inf".to_float() ! 0.0
+    if kind == NUM_NEG_INF : return "-inf".to_float() ! 0.0
+    if kind == NUM_NAN : return "nan".to_float() ! 0.0
+    return text.to_float() ! 0.0
 }
 
 // Pure-Valk base64 decoder for YAML `!!binary` tags; skips ASCII whitespace (` `, `\t`, `\n`, `\r`).

@@ -42,7 +42,7 @@ fn value_to[T](value: json.Value, path: String, deny_unknown: bool) T !Error {
     return value_to[T.$nonnull](value, path, deny_unknown) !>
     #elif T.$is_type_of(time.DateTime)
     let text = value.is_string ? value.string : ""
-    return parse_datetime(text) ?! throw .type(path_label(path) + " should be a date, or a date and time", 0, 0)
+    return parse_datetime(text) ?? throw .type(path_label(path) + " should be a date, or a date and time", 0, 0)
     #elif T.$has_method(from_yaml)
     return T.from_yaml(value) !>
     #elif T.$has_method(from_yaml_value_opts)
@@ -70,10 +70,10 @@ fn value_to[T](value: json.Value, path: String, deny_unknown: bool) T !Error {
     }
     let result = T {
         #loop properties T as prop
-        prop: <{
+        prop: {
             #if prop.$tag("yaml") == "-"
             #if prop.$has_default_value
-            return prop.$default_value
+            <- prop.$default_value
             #else
             #error "Skipped YAML property has no default value"
             #end
@@ -81,12 +81,12 @@ fn value_to[T](value: json.Value, path: String, deny_unknown: bool) T !Error {
             let name = prop.$tag("yaml", prop.name)
             let key = path.is_empty() ? name : path + "." + name
             #if prop.$has_explicit_default_value || prop.$type.$is_nullable || (prop.$has_tag("omitempty") && prop.$has_default_value)
-            let field = source.get(name) ! return prop.$default_value
-            if field.is_null : return prop.$default_value
-            return value_to[prop](field, key, deny_unknown) !>
+            let field = source.get(name) ! <- prop.$default_value
+            if field.is_null : <- prop.$default_value
+            <- value_to[prop](field, key, deny_unknown) !>
             #else
             let field = source.get(name) ! throw .type("'" + key + "' is missing", 0, 0)
-            return value_to[prop](field, key, deny_unknown) !>
+            <- value_to[prop](field, key, deny_unknown) !>
             #end
             #end
         }
@@ -306,9 +306,6 @@ extend Encoder {
 
 extend Array[YAML_ITEM] {
     - fn write_yaml_direct(enc: Encoder, indent: uint, ctx: u8) !Error {
-        #if YAML_ITEM.$is_raw_pointer
-        @unsafe
-        #end
         let node_id = container_identity(this)
         let guard = enc.enter_container(node_id) !>
         if guard != 0 {
@@ -330,26 +327,41 @@ extend Array[YAML_ITEM] {
             child_indent = indent + 2
             inline = true
         }
+        #if YAML_ITEM.$is_raw_pointer
+        @unsafe {
+            each this as item, index {
+                if index > 0 || !inline : enc.out.fill(' ', child_indent)
+                enc.out.write_byte('-')
+                enc.write_typed(item, child_indent, CTX_SEQ_ITEM) !>
+            }
+        }
+        #else
         each this as item, index {
             if index > 0 || !inline : enc.out.fill(' ', child_indent)
             enc.out.write_byte('-')
             enc.write_typed(item, child_indent, CTX_SEQ_ITEM) !>
         }
+        #end
         enc.leave_container(node_id)
     }
 
     - fn to_yaml_value_depth(stack: Array[uint], depth: uint) json.Value {
-        #if YAML_ITEM.$is_raw_pointer
-        @unsafe
-        #end
         if depth >= MAX_DEPTH_DEFAULT : return json.new_string("(too deep)")
         let node = container_identity(this)
         if stack.contains(node) : return json.new_string("(recursion)")
         stack.append(node)
         let result = Array[json.Value]{}
+        #if YAML_ITEM.$is_raw_pointer
+        @unsafe {
+            each this as item {
+                result.append(value_from(item, stack, depth + 1))
+            }
+        }
+        #else
         each this as item {
             result.append(value_from(item, stack, depth + 1))
         }
+        #end
         stack.pop_last() _
         return json.new_array(result)
     }
@@ -779,10 +791,10 @@ extend Deque[YAML_DEQUE_ITEM] {
 fn parse_datetime(text: String) ?time.DateTime {
     let n = text.length
     if n < 10 || text[4] != '-' || text[7] != '-' : return null
-    let year = read_digits(text, 0, 4) ?! return null
-    let month = read_digits(text, 5, 2) ?! return null
-    let day = read_digits(text, 8, 2) ?! return null
-    if n == 10 : return time.DateTime.new(year.to(int), month, day) !? null
+    let year = read_digits(text, 0, 4) ?? return null
+    let month = read_digits(text, 5, 2) ?? return null
+    let day = read_digits(text, 8, 2) ?? return null
+    if n == 10 : return time.DateTime.new(year.to(int), month, day) ! null
     let i: uint = 10
     if text[i] == 'T' || text[i] == 't' {
         i++
@@ -793,15 +805,15 @@ fn parse_datetime(text: String) ?time.DateTime {
     if i >= n : return null
     // The hour may have one digit
     let hour_digits: uint = (i + 1 < n && is_digit(text[i + 1])) ? 2 : 1
-    let hour = read_digits(text, i, hour_digits) ?! return null
+    let hour = read_digits(text, i, hour_digits) ?? return null
     i += hour_digits
     if i >= n || text[i] != ':' : return null
-    let minute = read_digits(text, i + 1, 2) ?! return null
+    let minute = read_digits(text, i + 1, 2) ?? return null
     i += 3
     let second: uint = 0
     let microsecond: uint = 0
     if i < n && text[i] == ':' {
-        second = read_digits(text, i + 1, 2) ?! return null
+        second = read_digits(text, i + 1, 2) ?? return null
         i += 3
         if i < n && text[i] == '.' {
             i++
@@ -832,15 +844,15 @@ fn parse_datetime(text: String) ?time.DateTime {
         i++
         if i >= n : return null
         let digits: uint = (i + 1 < n && is_digit(text[i + 1])) ? 2 : 1
-        let hours = read_digits(text, i, digits) ?! return null
+        let hours = read_digits(text, i, digits) ?? return null
         i += digits
         let minutes: uint = 0
         if i < n && text[i] == ':' {
-            minutes = read_digits(text, i + 1, 2) ?! return null
+            minutes = read_digits(text, i + 1, 2) ?? return null
             i += 3
         } else if digits == 2 && i + 2 <= n && is_digit(text[i]) && is_digit(text[i + 1]) {
             // Compact ISO-8601 offset such as +0530 or -0500
-            minutes = read_digits(text, i, 2) ?! return null
+            minutes = read_digits(text, i, 2) ?? return null
             i += 2
         }
         if hours > 23 || minutes > 59 : return null
@@ -848,10 +860,10 @@ fn parse_datetime(text: String) ?time.DateTime {
         if sign == '-' : offset = 0 - offset
     }
     if i != n : return null
-    let local_dt = time.DateTime.new(year.to(int), month, day, hour, minute, second, microsecond) !? null
+    let local_dt = time.DateTime.new(year.to(int), month, day, hour, minute, second, microsecond) ! null
     if !isset(local_dt) : return null
     if offset == 0 : return local_dt
-    return local_dt.add_minutes(0 - offset) !? null
+    return local_dt.add_minutes(0 - offset) ! null
 }
 
 // The number written with exactly `count` digits at `at`

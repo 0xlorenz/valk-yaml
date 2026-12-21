@@ -127,14 +127,14 @@ use valk.json
 + fn decode_with(text: String, options: DecodeOptions) json.Value !Error {
     let documents = parse_stream_string(text, options, true) !>
     if documents.length == 0 : return null
-    return documents.get(0) !? null
+    return documents.get(0) ! null
 }
 
 /// Reads one YAML document directly from a borrowed byte slice without copying the input.
 + fn decode_bytes(data: local &[u8], options: DecodeOptions (DecodeOptions{})) json.Value !Error {
     let documents = parse_stream_bytes(data, null, options, true) !>
     if documents.length == 0 : return null
-    return documents.get(0) !? null
+    return documents.get(0) ! null
 }
 
 /// Reads every document in a YAML text, the ones that `---` starts.

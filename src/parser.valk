@@ -277,7 +277,7 @@ class Parser {
         this.at = at
         let tag = this.slice_str(src, start, at - start)
         // The handle is `!`, `!!` or `!name!`
-        let end = tag.index_of_byte('!', 1) !? 0
+        let end = tag.index_of_byte('!', 1) ! 0
         let handle = tag.range(0, end + 1)
         let prefix = this.handles.get(handle) ! {
             if handle == "!!" : return "tag:yaml.org,2002:" + tag.range(2, tag.length - 2)

@@ -304,11 +304,11 @@ test "HashMap[int, V], FlatMap[int, V], clean root errors, and to_yaml/from_yaml
 
     let text = yaml.encode_of_with(holder, yaml.EncodeOptions { sort_keys: true }) ! { println(E.message) assert(false) return }
     let back = yaml.decode_to[MapHolder](text) ! { println(E.message) assert(false) return }
-    assert((back.int_hash.get(-5) !? "") == "neg")
-    assert((back.int_hash.get(42) !? "") == "ans")
-    assert((back.int_flat.get(1) !? "") == "one")
-    assert((back.int_flat.get(2) !? "") == "two")
-    assert((back.uint_flat.get(10) !? 0) == 100)
+    assert((back.int_hash.get(-5) ! "") == "neg")
+    assert((back.int_hash.get(42) ! "") == "ans")
+    assert((back.int_flat.get(1) ! "") == "one")
+    assert((back.int_flat.get(2) ! "") == "two")
+    assert((back.uint_flat.get(10) ! 0) == 100)
 
     // Invalid integer key in FlatMap[int, V]
     let bad_key = false
