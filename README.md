@@ -226,3 +226,7 @@ numbers), built with `--release`, on an AMD Ryzen 5 7600X; best of several runs:
 `make docs` regenerates the API documentation. `python3 tests/crosscheck.py` (with `pyyaml` and
 `ruamel.yaml` installed) regenerates `tests/python-samples.valk`, documents read by PyYAML and
 ruamel.yaml that the suite reads and writes back.
+
+## License
+
+[MIT](LICENSE).
