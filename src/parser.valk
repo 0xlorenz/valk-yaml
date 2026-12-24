@@ -28,6 +28,8 @@ class Parser {
     max_alias_expansions: uint (MAX_ALIAS_EXPANSIONS_DEFAULT)
     allow_duplicate_keys: bool (false)
     resolve_merge_keys: bool (true)
+    schema: Schema (.core)
+    tag_resolver: ?TagResolver (null)
     // `%TAG` handles
     handles: Map[String] (.{})
     // Where `next_content` last stopped, so asking again does not move on
@@ -47,8 +49,15 @@ class Parser {
             max_alias_expansions: options.max_alias_expansions
             allow_duplicate_keys: options.allow_duplicate_keys
             resolve_merge_keys: options.resolve_merge_keys
+            schema: options.schema
+            tag_resolver: options.tag_resolver
             buf: ByteBuffer.new(64)
         }
+    }
+
+    fn reset_for(owned_text: ?String) {
+        this.owned_text = owned_text
+        this.reset_stream()
     }
 
     fn reset_doc() {
@@ -263,8 +272,12 @@ class Parser {
         let start = this.at
         if start + 1 < len && src[start + 1] == '<' {
             let close = start + 2
-            while close < len && src[close] != '>' : close++
+            while close < len && src[close] != '>' {
+                if is_blank(src[close]) : this.fail_at(src, close, "A verbatim tag cannot contain whitespace")
+                close++
+            }
             if close >= len : this.fail(src, "A verbatim tag needs a '>' at its end")
+            if close == start + 2 : this.fail_at(src, start, "A verbatim tag cannot be empty")
             this.at = close + 1
             return this.slice_str(src, start + 2, close - start - 2)
         }
@@ -276,6 +289,7 @@ class Parser {
         }
         this.at = at
         let tag = this.slice_str(src, start, at - start)
+        if tag == "!" : return "!"
         // The handle is `!`, `!!` or `!name!`
         let end = tag.index_of_byte('!', 1) ! 0
         let handle = tag.range(0, end + 1)
@@ -316,12 +330,37 @@ class Parser {
         return anchor.value
     }
 
-    // The tag check for a collection, and its anchor
+    // The tag check for a collection, custom tag resolver, and its anchor
     fn finish(src: local &[u8], props: Props, value: json.Value, before: uint) json.Value !Error {
         let tag = props.tag
-        if is_scalar_tag(tag) || is_seq_tag(tag) || is_map_tag(tag) {
-            if value.is_array && !is_seq_tag(tag) : this.fail_type(src, "A sequence cannot have the tag '" + tag + "'")
-            if value.is_object && !is_map_tag(tag) : this.fail_type(src, "A mapping cannot have the tag '" + tag + "'")
+        if tag.length > 0 && tag != "!" {
+            if is_scalar_tag(tag) || is_seq_tag(tag) || is_map_tag(tag) {
+                if value.is_array && !is_seq_tag(tag) : this.fail_type(src, "A sequence cannot have the tag '" + tag + "'")
+                if value.is_object && !is_map_tag(tag) : this.fail_type(src, "A mapping cannot have the tag '" + tag + "'")
+                if tag == TAG_SET && value.is_object {
+                    each value.object as item, _ {
+                        if !item.is_null : this.fail_type(src, "A !!set mapping must have null values")
+                    }
+                } else if (tag == TAG_OMAP || tag == TAG_PAIRS) && value.is_array {
+                    let seen: ?HashSet[String] = tag == TAG_OMAP && !this.allow_duplicate_keys ? HashSet[String]{} : null
+                    each value.array as item {
+                        if !item.is_object || item.object.length != 1 {
+                            this.fail_type(src, "Each entry in a " + (tag == TAG_OMAP ? "!!omap" : "!!pairs") + " sequence must be a single-key mapping")
+                        }
+                        if isset(seen) {
+                            each item.object as _, k {
+                                if seen.has(k) : this.fail_duplicate(src, this.at, k)
+                                seen.add(k)
+                            }
+                        }
+                    }
+                }
+            } else {
+                let resolver = this.tag_resolver
+                if isset(resolver) {
+                    value = resolver(tag, value) !>
+                }
+            }
         }
         if props.anchor.length > 0 {
             let size = this.nodes > before ? this.nodes - before : 1

@@ -49,6 +49,18 @@ fn value_to[T](value: json.Value, path: String, deny_unknown: bool) T !Error {
     return T.from_yaml_value_opts(value, path, deny_unknown) !>
     #elif T.$has_method(from_yaml_value)
     return T.from_yaml_value(value, path) !>
+    #elif T.$is_enum && T.$is_integer
+    if value.is_string {
+        return T.from_name(value.string) ! throw .type(path_label(path) + " is not a valid enum value", 0, 0)
+    }
+    return value.to_type[T]() ! throw .type(path_label(path) + " is not a valid enum value", 0, 0)
+    #elif T.$is_enum && T.$has_method(from_name)
+    if !value.is_string : throw .type(path_label(path) + " should be a string", 0, 0)
+    let wanted = value.string
+    each T.items() as item {
+        if item.to(String) == wanted : return item
+    }
+    return T.from_name(wanted) ! throw .type(path_label(path) + " is not a valid enum value", 0, 0)
     #elif T.$is_type_of(json.Value) || T.$is_type_of(String) || T.$is_integer || T.$is_float || T.$is_bool || T.$has_method(from_json_value) || T.$has_method(from_json_value_auto) || !T.$is_structural
     return value.to_type[T]() ! throw .type(path_label(path) + " should be " + expected_kind[T](), 0, 0)
     #else
@@ -111,6 +123,8 @@ fn is_empty_value(data: $T) bool {
     return false
     #elif T.$is_type_of(String)
     return data.bytes == 0
+    #elif T.$is_enum && !T.$is_integer && T.$has_method(name)
+    return data.to(String).bytes == 0
     #elif T.$has_method(is_json_empty)
     return data.is_json_empty()
     #elif T.$is_bool
@@ -144,6 +158,8 @@ fn value_from(data: $T, stack: Array[uint], depth: uint) json.Value {
     return data.to_yaml_value(stack)
     #elif T.$has_method(to_json_string)
     return json.new_string(data.to_json_string())
+    #elif T.$is_enum && !T.$is_integer && T.$has_method(name)
+    return json.new_string(data.to(String))
     #elif T.$is_type_of(json.Value) || T.$is_type_of(String) || T.$is_integer || T.$is_float || T.$is_bool || T.$has_method(to_json_value) || T.$has_method(to_json_value_with_stack) || !T.$is_structural
     return json.from(data)
     #else
@@ -195,21 +211,18 @@ extend Encoder {
         this.write_scalar_str(value.to_json_string(), indent, ctx)
         #elif T.$has_method(to_yaml_value)
         this.write_json_value(value.to_yaml_value(this.stack), indent, ctx) !>
+        #elif T.$is_enum && !T.$is_integer && T.$has_method(name)
+        this.write_scalar_str(value.to(String), indent, ctx)
         #elif T.$is_integer
-        if ctx != CTX_DOC : this.out.write_byte(' ')
         #if T.$is_signed
-        this.out.write_int_ascii(value.to(int))
+        this.write_scalar_int(value.to(int), ctx)
         #else
-        this.out.write_uint_ascii(value.to(uint))
+        this.write_scalar_uint(value.to(uint), ctx)
         #end
-        this.out.write_byte('\n')
         #elif T.$is_float
-        if ctx != CTX_DOC : this.out.write_byte(' ')
-        write_float(this.out, value.to(float))
-        this.out.write_byte('\n')
+        this.write_scalar_float(value.to(float), ctx)
         #elif T.$is_bool
-        if ctx != CTX_DOC : this.out.write_byte(' ')
-        this.out.write(value ? "true\n" : "false\n")
+        this.write_scalar_bool(value, ctx)
         #elif T.$has_method(to_json_value) || T.$has_method(to_json_value_with_stack) || !T.$is_structural
         this.write_json_value(json.from(value), indent, ctx) !>
         #else
@@ -231,6 +244,69 @@ extend Encoder {
         #end
         if !has_fields {
             this.write_empty_map(ctx)
+            this.leave_container(node_id)
+            return
+        }
+        if ctx == CTX_FLOW || this.in_flow() {
+            if ctx == CTX_MAP_VAL || ctx == CTX_SEQ_ITEM : this.out.write_byte(' ')
+            this.out.write_byte('{')
+            if this.sort_keys {
+                let keys = Array[String]{}
+                #loop object value as prop
+                #if prop.$tag("yaml") != "-"
+                #if prop.$has_tag("omitempty")
+                if !is_empty_value(prop) : keys.append(prop.$tag("yaml", prop.name))
+                #else
+                keys.append(prop.$tag("yaml", prop.name))
+                #end
+                #end
+                #end
+                keys.sort()
+                each keys as wanted, index {
+                    #loop object value as prop
+                    #if prop.$tag("yaml") != "-"
+                    #if prop.$has_tag("omitempty")
+                    if !is_empty_value(prop) && wanted == prop.$tag("yaml", prop.name) {
+                        if index > 0 : this.out.write(", ")
+                        write_string_styled(this.out, wanted, true, this.quote_style)
+                        this.out.write(": ")
+                        this.write_typed(prop, indent, CTX_FLOW) !>
+                    }
+                    #else
+                    if wanted == prop.$tag("yaml", prop.name) {
+                        if index > 0 : this.out.write(", ")
+                        write_string_styled(this.out, wanted, true, this.quote_style)
+                        this.out.write(": ")
+                        this.write_typed(prop, indent, CTX_FLOW) !>
+                    }
+                    #end
+                    #end
+                    #end
+                }
+            } else {
+                let first = true
+                #loop object value as prop
+                #if prop.$tag("yaml") != "-"
+                #if prop.$has_tag("omitempty")
+                if !is_empty_value(prop) {
+                    if !first : this.out.write(", ")
+                    first = false
+                    write_string_styled(this.out, prop.$tag("yaml", prop.name), true, this.quote_style)
+                    this.out.write(": ")
+                    this.write_typed(prop, indent, CTX_FLOW) !>
+                }
+                #else
+                if !first : this.out.write(", ")
+                first = false
+                write_string_styled(this.out, prop.$tag("yaml", prop.name), true, this.quote_style)
+                this.out.write(": ")
+                this.write_typed(prop, indent, CTX_FLOW) !>
+                #end
+                #end
+                #end
+            }
+            this.out.write_byte('}')
+            if ctx != CTX_FLOW : this.out.write_byte('\n')
             this.leave_container(node_id)
             return
         }
@@ -262,14 +338,14 @@ extend Encoder {
                 #if prop.$has_tag("omitempty")
                 if !is_empty_value(prop) && wanted == prop.$tag("yaml", prop.name) {
                     if index > 0 || !inline : this.out.fill(' ', child_indent)
-                    write_string(this.out, wanted)
+                    write_string_styled(this.out, wanted, false, this.quote_style)
                     this.out.write_byte(':')
                     this.write_typed(prop, child_indent, CTX_MAP_VAL) !>
                 }
                 #else
                 if wanted == prop.$tag("yaml", prop.name) {
                     if index > 0 || !inline : this.out.fill(' ', child_indent)
-                    write_string(this.out, wanted)
+                    write_string_styled(this.out, wanted, false, this.quote_style)
                     this.out.write_byte(':')
                     this.write_typed(prop, child_indent, CTX_MAP_VAL) !>
                 }
@@ -285,14 +361,14 @@ extend Encoder {
             if !is_empty_value(prop) {
                 if !first || !inline : this.out.fill(' ', child_indent)
                 first = false
-                write_string(this.out, prop.$tag("yaml", prop.name))
+                write_string_styled(this.out, prop.$tag("yaml", prop.name), false, this.quote_style)
                 this.out.write_byte(':')
                 this.write_typed(prop, child_indent, CTX_MAP_VAL) !>
             }
             #else
             if !first || !inline : this.out.fill(' ', child_indent)
             first = false
-            write_string(this.out, prop.$tag("yaml", prop.name))
+            write_string_styled(this.out, prop.$tag("yaml", prop.name), false, this.quote_style)
             this.out.write_byte(':')
             this.write_typed(prop, child_indent, CTX_MAP_VAL) !>
             #end
@@ -317,11 +393,32 @@ extend Array[YAML_ITEM] {
             enc.leave_container(node_id)
             return
         }
+        if ctx == CTX_FLOW || enc.in_flow() {
+            if ctx == CTX_MAP_VAL || ctx == CTX_SEQ_ITEM : enc.out.write_byte(' ')
+            enc.out.write_byte('[')
+            #if YAML_ITEM.$is_raw_pointer
+            @unsafe {
+                each this as item, index {
+                    if index > 0 : enc.out.write(", ")
+                    enc.write_typed(item, indent, CTX_FLOW) !>
+                }
+            }
+            #else
+            each this as item, index {
+                if index > 0 : enc.out.write(", ")
+                enc.write_typed(item, indent, CTX_FLOW) !>
+            }
+            #end
+            enc.out.write_byte(']')
+            if ctx != CTX_FLOW : enc.out.write_byte('\n')
+            enc.leave_container(node_id)
+            return
+        }
         let child_indent = indent
         let inline = false
         if ctx == CTX_MAP_VAL {
             enc.out.write_byte('\n')
-            child_indent = indent + enc.step
+            child_indent = enc.indent_sequences ? indent + enc.step : indent
         } else if ctx == CTX_SEQ_ITEM {
             enc.out.write_byte(' ')
             child_indent = indent + 2
@@ -390,6 +487,35 @@ extend HashMap[YAML_KEY, YAML_VALUE] {
             enc.leave_container(node_id)
             return
         }
+        if ctx == CTX_FLOW || enc.in_flow() {
+            if ctx == CTX_MAP_VAL || ctx == CTX_SEQ_ITEM : enc.out.write_byte(' ')
+            enc.out.write_byte('{')
+            if enc.sort_keys {
+                let keys = Array[String]{}
+                each this as _, key : keys.append(key)
+                keys.sort()
+                each keys as key, index {
+                    if index > 0 : enc.out.write(", ")
+                    write_string_styled(enc.out, key, true, enc.quote_style)
+                    enc.out.write(": ")
+                    let item = this.get(key) ! continue
+                    enc.write_typed(item, indent, CTX_FLOW) !>
+                }
+            } else {
+                let first = true
+                each this as item, key {
+                    if !first : enc.out.write(", ")
+                    first = false
+                    write_string_styled(enc.out, key, true, enc.quote_style)
+                    enc.out.write(": ")
+                    enc.write_typed(item, indent, CTX_FLOW) !>
+                }
+            }
+            enc.out.write_byte('}')
+            if ctx != CTX_FLOW : enc.out.write_byte('\n')
+            enc.leave_container(node_id)
+            return
+        }
         let child_indent = indent
         let inline = false
         if ctx == CTX_MAP_VAL {
@@ -406,7 +532,7 @@ extend HashMap[YAML_KEY, YAML_VALUE] {
             keys.sort()
             each keys as key, index {
                 if index > 0 || !inline : enc.out.fill(' ', child_indent)
-                write_string(enc.out, key)
+                write_string_styled(enc.out, key, false, enc.quote_style)
                 enc.out.write_byte(':')
                 let item = this.get(key) ! continue
                 enc.write_typed(item, child_indent, CTX_MAP_VAL) !>
@@ -416,7 +542,7 @@ extend HashMap[YAML_KEY, YAML_VALUE] {
             each this as item, key {
                 if !first || !inline : enc.out.fill(' ', child_indent)
                 first = false
-                write_string(enc.out, key)
+                write_string_styled(enc.out, key, false, enc.quote_style)
                 enc.out.write_byte(':')
                 enc.write_typed(item, child_indent, CTX_MAP_VAL) !>
             }
@@ -459,6 +585,45 @@ extend HashMap[YAML_KEY, YAML_VALUE] {
             enc.leave_container(node_id)
             return
         }
+        let q: u8 = enc.quote_style == .single ? '\'' : '"'
+        if ctx == CTX_FLOW || enc.in_flow() {
+            if ctx == CTX_MAP_VAL || ctx == CTX_SEQ_ITEM : enc.out.write_byte(' ')
+            enc.out.write_byte('{')
+            if enc.sort_keys {
+                let keys = Array[String]{}
+                each this as _, key : keys.append(key.to_string())
+                keys.sort()
+                each keys as key_str, index {
+                    let key = key_str.to(YAML_KEY) ! continue
+                    let item = this.get(key) ! continue
+                    if index > 0 : enc.out.write(", ")
+                    enc.out.write_byte(q)
+                    enc.out.write(key_str)
+                    enc.out.write_byte(q)
+                    enc.out.write(": ")
+                    enc.write_typed(item, indent, CTX_FLOW) !>
+                }
+            } else {
+                let first = true
+                each this as item, key {
+                    if !first : enc.out.write(", ")
+                    first = false
+                    enc.out.write_byte(q)
+                    #if YAML_KEY.$is_signed
+                    enc.out.write_int_ascii(key.to(int))
+                    #else
+                    enc.out.write_uint_ascii(key.to(uint))
+                    #end
+                    enc.out.write_byte(q)
+                    enc.out.write(": ")
+                    enc.write_typed(item, indent, CTX_FLOW) !>
+                }
+            }
+            enc.out.write_byte('}')
+            if ctx != CTX_FLOW : enc.out.write_byte('\n')
+            enc.leave_container(node_id)
+            return
+        }
         let child_indent = indent
         let inline = false
         if ctx == CTX_MAP_VAL {
@@ -477,9 +642,10 @@ extend HashMap[YAML_KEY, YAML_VALUE] {
                 let key = key_str.to(YAML_KEY) ! continue
                 let item = this.get(key) ! continue
                 if index > 0 || !inline : enc.out.fill(' ', child_indent)
-                enc.out.write_byte('"')
+                enc.out.write_byte(q)
                 enc.out.write(key_str)
-                enc.out.write("\":")
+                enc.out.write_byte(q)
+                enc.out.write_byte(':')
                 enc.write_typed(item, child_indent, CTX_MAP_VAL) !>
             }
         } else {
@@ -487,13 +653,14 @@ extend HashMap[YAML_KEY, YAML_VALUE] {
             each this as item, key {
                 if !first || !inline : enc.out.fill(' ', child_indent)
                 first = false
-                enc.out.write_byte('"')
+                enc.out.write_byte(q)
                 #if YAML_KEY.$is_signed
                 enc.out.write_int_ascii(key.to(int))
                 #else
                 enc.out.write_uint_ascii(key.to(uint))
                 #end
-                enc.out.write("\":")
+                enc.out.write_byte(q)
+                enc.out.write_byte(':')
                 enc.write_typed(item, child_indent, CTX_MAP_VAL) !>
             }
         }
@@ -540,6 +707,35 @@ extend FlatMap[YAML_FLAT_KEY, YAML_FLAT_VALUE] {
             enc.leave_container(node_id)
             return
         }
+        if ctx == CTX_FLOW || enc.in_flow() {
+            if ctx == CTX_MAP_VAL || ctx == CTX_SEQ_ITEM : enc.out.write_byte(' ')
+            enc.out.write_byte('{')
+            if enc.sort_keys {
+                let keys = Array[String]{}
+                each this as _, key : keys.append(key)
+                keys.sort()
+                each keys as key, index {
+                    if index > 0 : enc.out.write(", ")
+                    write_string_styled(enc.out, key, true, enc.quote_style)
+                    enc.out.write(": ")
+                    let item = this.get(key) ! continue
+                    enc.write_typed(item, indent, CTX_FLOW) !>
+                }
+            } else {
+                let first = true
+                each this as item, key {
+                    if !first : enc.out.write(", ")
+                    first = false
+                    write_string_styled(enc.out, key, true, enc.quote_style)
+                    enc.out.write(": ")
+                    enc.write_typed(item, indent, CTX_FLOW) !>
+                }
+            }
+            enc.out.write_byte('}')
+            if ctx != CTX_FLOW : enc.out.write_byte('\n')
+            enc.leave_container(node_id)
+            return
+        }
         let child_indent = indent
         let inline = false
         if ctx == CTX_MAP_VAL {
@@ -556,7 +752,7 @@ extend FlatMap[YAML_FLAT_KEY, YAML_FLAT_VALUE] {
             keys.sort()
             each keys as key, index {
                 if index > 0 || !inline : enc.out.fill(' ', child_indent)
-                write_string(enc.out, key)
+                write_string_styled(enc.out, key, false, enc.quote_style)
                 enc.out.write_byte(':')
                 let item = this.get(key) ! continue
                 enc.write_typed(item, child_indent, CTX_MAP_VAL) !>
@@ -566,7 +762,7 @@ extend FlatMap[YAML_FLAT_KEY, YAML_FLAT_VALUE] {
             each this as item, key {
                 if !first || !inline : enc.out.fill(' ', child_indent)
                 first = false
-                write_string(enc.out, key)
+                write_string_styled(enc.out, key, false, enc.quote_style)
                 enc.out.write_byte(':')
                 enc.write_typed(item, child_indent, CTX_MAP_VAL) !>
             }
@@ -609,6 +805,45 @@ extend FlatMap[YAML_FLAT_KEY, YAML_FLAT_VALUE] {
             enc.leave_container(node_id)
             return
         }
+        let q: u8 = enc.quote_style == .single ? '\'' : '"'
+        if ctx == CTX_FLOW || enc.in_flow() {
+            if ctx == CTX_MAP_VAL || ctx == CTX_SEQ_ITEM : enc.out.write_byte(' ')
+            enc.out.write_byte('{')
+            if enc.sort_keys {
+                let keys = Array[String]{}
+                each this as _, key : keys.append(key.to_string())
+                keys.sort()
+                each keys as key_str, index {
+                    let key = key_str.to(YAML_FLAT_KEY) ! continue
+                    let item = this.get(key) ! continue
+                    if index > 0 : enc.out.write(", ")
+                    enc.out.write_byte(q)
+                    enc.out.write(key_str)
+                    enc.out.write_byte(q)
+                    enc.out.write(": ")
+                    enc.write_typed(item, indent, CTX_FLOW) !>
+                }
+            } else {
+                let first = true
+                each this as item, key {
+                    if !first : enc.out.write(", ")
+                    first = false
+                    enc.out.write_byte(q)
+                    #if YAML_FLAT_KEY.$is_signed
+                    enc.out.write_int_ascii(key.to(int))
+                    #else
+                    enc.out.write_uint_ascii(key.to(uint))
+                    #end
+                    enc.out.write_byte(q)
+                    enc.out.write(": ")
+                    enc.write_typed(item, indent, CTX_FLOW) !>
+                }
+            }
+            enc.out.write_byte('}')
+            if ctx != CTX_FLOW : enc.out.write_byte('\n')
+            enc.leave_container(node_id)
+            return
+        }
         let child_indent = indent
         let inline = false
         if ctx == CTX_MAP_VAL {
@@ -627,9 +862,10 @@ extend FlatMap[YAML_FLAT_KEY, YAML_FLAT_VALUE] {
                 let key = key_str.to(YAML_FLAT_KEY) ! continue
                 let item = this.get(key) ! continue
                 if index > 0 || !inline : enc.out.fill(' ', child_indent)
-                enc.out.write_byte('"')
+                enc.out.write_byte(q)
                 enc.out.write(key_str)
-                enc.out.write("\":")
+                enc.out.write_byte(q)
+                enc.out.write_byte(':')
                 enc.write_typed(item, child_indent, CTX_MAP_VAL) !>
             }
         } else {
@@ -637,13 +873,14 @@ extend FlatMap[YAML_FLAT_KEY, YAML_FLAT_VALUE] {
             each this as item, key {
                 if !first || !inline : enc.out.fill(' ', child_indent)
                 first = false
-                enc.out.write_byte('"')
+                enc.out.write_byte(q)
                 #if YAML_FLAT_KEY.$is_signed
                 enc.out.write_int_ascii(key.to(int))
                 #else
                 enc.out.write_uint_ascii(key.to(uint))
                 #end
-                enc.out.write("\":")
+                enc.out.write_byte(q)
+                enc.out.write_byte(':')
                 enc.write_typed(item, child_indent, CTX_MAP_VAL) !>
             }
         }
@@ -689,11 +926,25 @@ extend HashSet[YAML_SET_ITEM] {
             enc.leave_container(node_id)
             return
         }
+        if ctx == CTX_FLOW || enc.in_flow() {
+            if ctx == CTX_MAP_VAL || ctx == CTX_SEQ_ITEM : enc.out.write_byte(' ')
+            enc.out.write_byte('[')
+            let first = true
+            each this as item {
+                if !first : enc.out.write(", ")
+                first = false
+                enc.write_typed(item, indent, CTX_FLOW) !>
+            }
+            enc.out.write_byte(']')
+            if ctx != CTX_FLOW : enc.out.write_byte('\n')
+            enc.leave_container(node_id)
+            return
+        }
         let child_indent = indent
         let inline = false
         if ctx == CTX_MAP_VAL {
             enc.out.write_byte('\n')
-            child_indent = indent + enc.step
+            child_indent = enc.indent_sequences ? indent + enc.step : indent
         } else if ctx == CTX_SEQ_ITEM {
             enc.out.write_byte(' ')
             child_indent = indent + 2
@@ -745,11 +996,23 @@ extend Deque[YAML_DEQUE_ITEM] {
             enc.leave_container(node_id)
             return
         }
+        if ctx == CTX_FLOW || enc.in_flow() {
+            if ctx == CTX_MAP_VAL || ctx == CTX_SEQ_ITEM : enc.out.write_byte(' ')
+            enc.out.write_byte('[')
+            each this as item, index {
+                if index > 0 : enc.out.write(", ")
+                enc.write_typed(item, indent, CTX_FLOW) !>
+            }
+            enc.out.write_byte(']')
+            if ctx != CTX_FLOW : enc.out.write_byte('\n')
+            enc.leave_container(node_id)
+            return
+        }
         let child_indent = indent
         let inline = false
         if ctx == CTX_MAP_VAL {
             enc.out.write_byte('\n')
-            child_indent = indent + enc.step
+            child_indent = enc.indent_sequences ? indent + enc.step : indent
         } else if ctx == CTX_SEQ_ITEM {
             enc.out.write_byte(' ')
             child_indent = indent + 2

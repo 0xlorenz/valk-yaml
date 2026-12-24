@@ -1,0 +1,382 @@
+use yaml
+use valk.fs
+use valk.json
+
+enum Priority {
+    low
+    medium
+    high
+}
+
+enum EnvName : String {
+    dev ("development")
+    prod ("production")
+}
+
+class ServiceCfg {
+    name: String
+    priority: Priority (.medium)
+    env: EnvName (.dev)
+    tags: Array[String] (.{})
+    meta: Map[String] (.{})
+}
+
+class HostEntry {
+    host: String
+    port: uint (80)
+}
+
+test "EncodeOptions: flow_style, flow_level, quote_style, explicit_end, indent_sequences, line_width" {
+    let doc = json.new_object()
+    doc.set("name", json.new_string("app"))
+    doc.set("comma", json.new_string("a, b"))
+    doc.set("quote", json.new_string("it's: fine"))
+    let sub = json.new_object()
+    sub.set("x", json.new_int(1))
+    sub.set("y", json.new_bool(true))
+    doc.set("sub", sub)
+    let arr = json.new_array()
+    arr.append(json.new_string("one"))
+    arr.append(json.new_string("two,three"))
+    doc.set("arr", arr)
+
+    // Full flow_style + sort_keys + explicit_start + explicit_end
+    let flow = yaml.encode_with(doc, yaml.EncodeOptions {
+        flow_style: true
+        sort_keys: true
+        explicit_start: true
+        explicit_end: true
+    }) ! { println(E.message) assert(false) return }
+    assert(flow.starts_with("---\n{arr: [one, \"two,three\"], comma: \"a, b\""))
+    assert(flow.ends_with("}\n...\n"))
+    let flow_back = yaml.decode(flow) ! { println(E.message) assert(false) return }
+    assert(flow_back["comma"].string == "a, b")
+    assert(flow_back["arr"][1].string == "two,three")
+    assert(flow_back["sub"]["x"].int == 1)
+
+    // flow_style + quote_style: .double produces JSON-compatible YAML
+    let json_like = yaml.encode_with(doc, yaml.EncodeOptions {
+        flow_style: true
+        sort_keys: true
+        quote_style: .double
+    }) ! { println(E.message) assert(false) return }
+    assert(json_like.starts_with("{\"arr\": [\"one\", \"two,three\"]"))
+    let parsed_json = json.decode(json_like) ! { println("not valid JSON: " + json_like) assert(false) return }
+    assert(parsed_json["name"].string == "app" && parsed_json["sub"]["y"].bool)
+
+    // flow_level: 2 keeps top-level block and child collections in flow style
+    let hybrid = yaml.encode_with(doc, yaml.EncodeOptions {
+        flow_level: 2
+        sort_keys: true
+    }) ! { println(E.message) assert(false) return }
+    assert(hybrid.contains("arr: [one, \"two,three\"]\n"))
+    assert(hybrid.contains("sub: {x: 1, y: true}\n"))
+    let hybrid_back = yaml.decode(hybrid) ! { println(E.message) assert(false) return }
+    assert(hybrid_back["sub"]["x"].int == 1 && hybrid_back["arr"][0].string == "one")
+
+    // quote_style: .single prefers single quotes, falls back to double quotes for control chars
+    let qdoc = json.new_object()
+    qdoc.set("plain", json.new_string("hello"))
+    qdoc.set("bool_str", json.new_string("true"))
+    qdoc.set("apos", json.new_string("'hi'"))
+    qdoc.set("ctrl", json.new_string("a\tb"))
+    let single = yaml.encode_with(qdoc, yaml.EncodeOptions { quote_style: .single }) ! { assert(false) return }
+    assert(single.contains("plain: hello\n"))
+    assert(single.contains("bool_str: 'true'\n"))
+    assert(single.contains("apos: '''hi'''\n"))
+    assert(single.contains("ctrl: \"a\\tb\"\n"))
+    let single_back = yaml.decode(single) ! { println(E.message) assert(false) return }
+    assert(single_back["apos"].string == "'hi'" && single_back["ctrl"].string == "a\tb")
+
+    // indent_sequences: false puts sequence dashes at key's indent
+    let compact_seq = yaml.encode_with(doc, yaml.EncodeOptions {
+        indent_sequences: false
+        sort_keys: true
+    }) ! { assert(false) return }
+    assert(compact_seq.contains("arr:\n- one\n- two,three\n"))
+    let cs_back = yaml.decode(compact_seq) ! { println(E.message) assert(false) return }
+    assert(cs_back["arr"].array.length == 2 && cs_back["arr"][1].string == "two,three")
+
+    // line_width wraps long single-line strings into folded block scalars (`>-`) and round-trips
+    let long_text = "The quick brown fox jumps over the lazy dog near the riverbank"
+    let wdoc = json.new_object()
+    wdoc.set("desc", json.new_string(long_text))
+    wdoc.set("double_sp", json.new_string("cannot  fold  double  spaces  safely  here"))
+    let wrapped = yaml.encode_with(wdoc, yaml.EncodeOptions { line_width: 24 }) ! { assert(false) return }
+    assert(wrapped.contains("desc: >-\n"))
+    assert(!wrapped.contains("double_sp: >-"))
+    let wback = yaml.decode(wrapped) ! { println(E.message) assert(false) return }
+    assert(wback["desc"].string == long_text)
+    assert(wback["double_sp"].string == "cannot  fold  double  spaces  safely  here")
+}
+
+test "Typed encoding with flow_style, flow_level, indent_sequences, and Valk enums" {
+    let cfg = ServiceCfg {
+        name: "api"
+        priority: .high
+        env: .prod
+        tags: .{ "v1", "edge" }
+        meta: .{ "region" => "eu", "tier" => "1" }
+    }
+
+    // Block encode + decode round-trip with enums
+    let block = yaml.encode_of_with(cfg, yaml.EncodeOptions {
+        sort_keys: true
+        indent_sequences: false
+        explicit_end: true
+    }) ! { println(E.message) assert(false) return }
+    assert(block.contains("env: production\n"))
+    assert(block.contains("priority: 2\n"))
+    assert(block.contains("tags:\n- v1\n- edge\n"))
+    assert(block.ends_with("...\n"))
+
+    let back1 = yaml.decode_to[ServiceCfg](block) ! { println(E.message) assert(false) return }
+    assert(back1.name == "api" && back1.priority == .high && back1.env == .prod)
+    assert(back1.tags.length == 2 && (back1.meta.get("region") ! "") == "eu")
+
+    // Decode integer enum by name AND string enum by item name or value
+    let by_name = yaml.decode_to[ServiceCfg]("name: svc\npriority: low\nenv: dev\n") ! { println(E.message) assert(false) return }
+    assert(by_name.priority == .low && by_name.env == .dev)
+
+    // Invalid enum value throws .type
+    let bad_enum = false
+    yaml.decode_to[ServiceCfg]("name: svc\npriority: urgent\n") ! {
+        assert(E is .type)
+        assert(E.message.contains("priority"))
+        bad_enum = true
+    }
+    assert(bad_enum)
+
+    // Typed flow_style + quote_style: .double -> valid JSON
+    let typed_flow = yaml.encode_of_with(cfg, yaml.EncodeOptions {
+        flow_style: true
+        sort_keys: true
+        quote_style: .double
+    }) ! { println(E.message) assert(false) return }
+    let as_json = json.decode(typed_flow) ! { println("bad json: " + typed_flow) assert(false) return }
+    assert(as_json["env"].string == "production" && as_json["tags"][0].string == "v1")
+    let back2 = yaml.decode_to[ServiceCfg](typed_flow) ! { println(E.message) assert(false) return }
+    assert(back2.priority == .high && back2.env == .prod)
+
+    // to_value on struct with string enum
+    let tv = yaml.to_value(cfg)
+    assert(tv["env"].string == "production" && tv["priority"].int == 2)
+}
+
+test "Direct local &[u8] inputs on decode/decode_all/decode_to and reusable Decoder" {
+    let buf = ByteBuffer.new(64)
+    buf.write("host: 10.0.0.1\nport: 8443\n")
+
+    // Pass ByteBuffer and sub-slices directly to decode / decode_to
+    let v = yaml.decode(buf) ! { println(E.message) assert(false) return }
+    assert(v["host"].string == "10.0.0.1" && v["port"].int == 8443)
+
+    let h = yaml.decode_to[HostEntry](buf) ! { println(E.message) assert(false) return }
+    assert(h.host == "10.0.0.1" && h.port == 8443)
+
+    let raw = [u8]{ 'a', ':', ' ', '7' }
+    let v2 = yaml.decode(raw) ! { println(E.message) assert(false) return }
+    assert(v2["a"].int == 7)
+
+    // Reusable Decoder across many calls, mixed String & bytes, and after errors
+    let dec = yaml.Decoder.new(yaml.DecodeOptions { deny_unknown_fields: true })
+    let d1 = dec.decode("x: 1\n") ! { assert(false) return }
+    assert(d1["x"].int == 1)
+    let d2 = dec.decode(buf) ! { assert(false) return }
+    assert(d2["port"].int == 8443)
+
+    // Error on one call must not poison subsequent calls
+    let errored = false
+    dec.decode("a: [unclosed\n") ! {
+        assert(E is .syntax)
+        errored = true
+    }
+    assert(errored)
+
+    let h2 = dec.decode_to[HostEntry]("host: ok\nport: 90\n") ! { println(E.message) assert(false) return }
+    assert(h2.host == "ok" && h2.port == 90)
+
+    let multi = dec.decode_all_to[HostEntry]("host: a\n---\nhost: b\nport: 443\n") ! { println(E.message) assert(false) return }
+    assert(multi.length == 2 && multi[0].port == 80 && multi[1].port == 443)
+
+    dec.reset()
+    let d3 = dec.decode("after_reset: true\n") ! { assert(false) return }
+    assert(d3["after_reset"].bool)
+}
+
+test "Reader.reset_with / reset_bytes and Writer.reset_out reuse" {
+    let reader = yaml.Reader.new("a: 1\n---\na: 2\n")
+    let r1 = reader.next() ! { assert(false) return }
+    assert(isset(r1))
+    if isset(r1) : assert(r1.value["a"].int == 1)
+
+    // Rebind to a new String stream
+    reader.reset_with("b: 99\n")
+    let r2 = reader.next() ! { assert(false) return }
+    assert(isset(r2))
+    if isset(r2) : assert(r2.index == 0 && r2.value["b"].int == 99)
+    let r3 = reader.next() ! { assert(false) return }
+    assert(!isset(r3) && reader.done)
+
+    // Rebind to a new byte slice
+    let bbuf = ByteBuffer.new(32)
+    bbuf.write("c: 7\n")
+    reader.reset_bytes(bbuf.view())
+    let r4 = reader.next() ! { assert(false) return }
+    assert(isset(r4))
+    if isset(r4) : assert(r4.value["c"].int == 7)
+
+    // Writer.reset_out with explicit_end
+    let out1 = ByteBuffer.new(64)
+    let out2 = ByteBuffer.new(64)
+    let w = yaml.Writer.new(out1, yaml.EncodeOptions { explicit_end: true })
+    w.write(json.new_int(1)) ! { assert(false) return }
+    assert(out1.to_string() == "1\n...\n")
+    w.reset_out(out2)
+    assert(w.documents == 0)
+    w.write(json.new_int(2)) ! { assert(false) return }
+    assert(out2.to_string() == "2\n...\n")
+}
+
+test "Path helpers: get_path, has_path, get_path_to, set_path" {
+    let doc = yaml.decode("
+server:
+  host: 127.0.0.1
+  tls: null
+  backends:
+    - host: a.local
+      port: 8001
+    - host: b.local
+      port: 8002
+  matrix:
+    - [10, 20]
+    - [30, 40]
+  labels:
+    \"app.kubernetes.io/name\": demo
+") ! { println(E.message) assert(false) return }
+
+    // Empty path returns root
+    assert(yaml.has_path(doc, ""))
+    assert(yaml.get_path(doc, "").is_object)
+
+    // Dotted and bracket access
+    assert(yaml.get_path(doc, "server.host").string == "127.0.0.1")
+    assert(yaml.get_path(doc, "server.backends[0].port").int == 8001)
+    assert(yaml.get_path(doc, "server.backends.1.host").string == "b.local")
+    assert(yaml.get_path(doc, "server.matrix[1][0]").int == 30)
+    assert(yaml.get_path(doc, "server.labels.app\\.kubernetes\\.io/name").string == "demo")
+
+    // has_path distinguishes explicit null from missing
+    assert(yaml.has_path(doc, "server.tls"))
+    assert(yaml.get_path(doc, "server.tls").is_null)
+    assert(!yaml.has_path(doc, "server.missing"))
+    assert(!yaml.has_path(doc, "server.backends[99].port"))
+    assert(!yaml.has_path(doc, "server.host.deeper"))
+
+    // get_path_to[T]
+    let backend = yaml.get_path_to[HostEntry](doc, "server.backends[1]") ! { println(E.message) assert(false) return }
+    assert(backend.host == "b.local" && backend.port == 8002)
+
+    let missing_opt = yaml.get_path_to[?HostEntry](doc, "server.backends[5]") ! { assert(false) return }
+    assert(!isset(missing_opt))
+
+    let missing_req = false
+    yaml.get_path_to[HostEntry](doc, "server.nope") ! {
+        assert(E is .type)
+        assert(E.message == "'server.nope' is missing")
+        missing_req = true
+    }
+    assert(missing_req)
+
+    // set_path updates existing keys, array indices, and creates intermediate mappings
+    assert(yaml.set_path(doc, "server.host", json.new_string("0.0.0.0")))
+    assert(yaml.get_path(doc, "server.host").string == "0.0.0.0")
+
+    assert(yaml.set_path(doc, "server.backends[0].port", json.new_int(9001)))
+    assert(yaml.get_path(doc, "server.backends[0].port").int == 9001)
+
+    assert(yaml.set_path(doc, "server.new_section.enabled", json.new_bool(true)))
+    assert(yaml.get_path(doc, "server.new_section.enabled").bool)
+
+    // Invalid set_path returns false
+    assert(!yaml.set_path(doc, "", json.new_int(1)))
+    assert(!yaml.set_path(doc, "server.backends[9].port", json.new_int(1)))
+    assert(!yaml.set_path(doc, "server.host.child", json.new_int(1)))
+    assert(!yaml.set_path(doc, "server.", json.new_int(1)))
+}
+
+test "Error.format_with_source renders source line and caret" {
+    let src = "first: ok\né: [unclosed\nthird: 3\n"
+    let formatted = ""
+    yaml.decode(src) ! {
+        formatted = E.format_with_source(src)
+    }
+    assert(formatted.contains("(line 2, column 4)"))
+    assert(formatted.contains("  2 | é: [unclosed"))
+    assert(formatted.contains("    |    ^"))
+
+    // Error without line returns plain message
+    let no_loc: yaml.Error = .type("'x' is missing", 0, 0)
+    assert(no_loc.format_with_source(src) == "'x' is missing")
+}
+
+test "File helpers: encode_file, decode_file, encode_of_file, decode_file_to, multi-doc, Reader.from_file" {
+    let path = "/tmp/valk_yaml_test_single.yaml"
+    let multi_path = "/tmp/valk_yaml_test_multi.yaml"
+
+    let item = HostEntry { host: "file.local", port: 9999 }
+    yaml.encode_of_file(path, item, yaml.EncodeOptions { explicit_start: true }) ! { println(E.message) assert(false) return }
+
+    let read_val = yaml.decode_file(path) ! { println(E.message) assert(false) return }
+    assert(read_val["host"].string == "file.local" && read_val["port"].int == 9999)
+
+    let read_typed = yaml.decode_file_to[HostEntry](path) ! { println(E.message) assert(false) return }
+    assert(read_typed.host == "file.local" && read_typed.port == 9999)
+
+    // Multi-document file helpers & Reader.from_file
+    let items = Array[HostEntry]{
+        HostEntry { host: "h1", port: 80 }
+        HostEntry { host: "h2", port: 443 }
+    }
+    yaml.encode_all_of_file[HostEntry](multi_path, items) ! { println(E.message) assert(false) return }
+
+    let all_vals = yaml.decode_all_file(multi_path) ! { println(E.message) assert(false) return }
+    assert(all_vals.length == 2 && all_vals[1]["port"].int == 443)
+
+    let all_typed = yaml.decode_all_file_to[HostEntry](multi_path) ! { println(E.message) assert(false) return }
+    assert(all_typed.length == 2 && all_typed[0].host == "h1" && all_typed[1].host == "h2")
+
+    let fr = yaml.Reader.from_file(multi_path) ! { println(E.message) assert(false) return }
+    let f1 = fr.next_to[HostEntry]() ! { println(E.message) assert(false) return }
+    assert(isset(f1))
+    if isset(f1) : assert(f1.host == "h1")
+    let f2 = fr.next_to[HostEntry]() ! { println(E.message) assert(false) return }
+    assert(isset(f2))
+    if isset(f2) : assert(f2.port == 443)
+
+    // encode_file / encode_all_file
+    yaml.encode_file(path, read_val) ! { println(E.message) assert(false) return }
+    yaml.encode_all_file(multi_path, all_vals) ! { println(E.message) assert(false) return }
+
+    // FileError wraps both IoError and yaml.Error cleanly
+    let io_err = false
+    yaml.decode_file("/tmp/valk_yaml_does_not_exist_99999.yaml") ! {
+        assert(E is .io)
+        assert(E.line == 0 && E.column == 0)
+        assert(E.message.starts_with("I/O error:"))
+        io_err = true
+    }
+    assert(io_err)
+
+    fs.write(path, "bad: [1, 2\n") ! {}
+    let yaml_err = false
+    yaml.decode_file(path) ! {
+        assert(E is .yaml)
+        assert(E.line == 1 && E.column == 6)
+        yaml_err = true
+    }
+    assert(yaml_err)
+
+    fs.delete_file(path) ! {}
+    fs.delete_file(multi_path) ! {}
+}

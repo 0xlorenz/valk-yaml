@@ -1,0 +1,218 @@
+use valk.json
+
+// Dotted and bracket-indexed path navigation over decoded `json.Value` documents.
+//
+// Syntax:
+// - Dotted keys: `"server.host"`, `"a.b.c"`
+// - Array indices: `"servers[0].port"` or `"servers.0.port"`
+// - Escaped characters in keys: `"meta.a\\.b"` matches key `"a.b"`, `\[`, `\]`, `\\`
+
+/// Reads the value at `path` inside `root`, returning `null` if any segment is missing.
+///
+/// Supports dotted keys (`"server.port"`), bracket indices (`"servers[0].host"`), numeric
+/// segments on arrays (`"servers.0.host"`), and backslash-escaped literals (`"labels.app\\.io"`).
+/// An empty path returns `root`.
++ fn get_path(root: json.Value, path: local &[u8]) json.Value {
+    let found, value = lookup_path(root, path)
+    if !found : return null
+    return value
+}
+
+/// Returns whether `path` exists inside `root`, distinguishing an explicit `null` value from a
+/// missing key or out-of-range index.
++ fn has_path(root: json.Value, path: local &[u8]) bool {
+    let found, _ = lookup_path(root, path)
+    return found
+}
+
+/// Reads the value at `path` inside `root` and decodes it into `T`.
+///
+/// Throws `.type` if the path does not exist (for non-nullable `T`) or does not fit `T`.
++ fn get_path_to[T](root: json.Value, path: local &[u8], options: DecodeOptions (DecodeOptions{})) T !Error {
+    let found, value = lookup_path(root, path)
+    if !found {
+        #if T.$is_nullable
+        return null
+        #else
+        throw .type("'" + path.to_string() + "' is missing", 0, 0)
+        #end
+    }
+    return value_to[T](value, path.to_string(), options.deny_unknown_fields) !>
+}
+
+/// Sets `value` at `path` inside `root`, creating missing intermediate mappings when needed.
+///
+/// Returns `true` if the value was written, or `false` if `path` is empty/malformed, hits a
+/// scalar, or references an out-of-range array index.
++ fn set_path(root: json.Value, path: local &[u8], value: json.Value) bool {
+    let n = path.length
+    if n == 0 : return false
+    if !root.is_object && !root.is_array : return false
+    let cur = root
+    let pos: uint = 0
+    while pos < n {
+        let ok, key, is_index, index, next_pos = next_path_segment(path, pos)
+        if !ok : return false
+        let is_last = next_pos >= n
+        if is_last {
+            if is_index {
+                if !cur.is_array : return false
+                let arr = cur.array
+                if index >= arr.length : return false
+                arr.set(index, value) ! return false
+                return true
+            }
+            if cur.is_array {
+                let idx = parse_uint_key(key) ?? return false
+                let arr = cur.array
+                if idx >= arr.length : return false
+                arr.set(idx, value) ! return false
+                return true
+            }
+            if !cur.is_object : return false
+            cur.object.set(key, value)
+            return true
+        }
+        // Traverse to next container
+        if is_index {
+            if !cur.is_array : return false
+            let arr = cur.array
+            if index >= arr.length : return false
+            cur = arr.get(index) ! return false
+        } else if cur.is_array {
+            let idx = parse_uint_key(key) ?? return false
+            let arr = cur.array
+            if idx >= arr.length : return false
+            cur = arr.get(idx) ! return false
+        } else if cur.is_object {
+            let map = cur.object
+            let next_val = map.get(key) ! {
+                // Peek if the following segment requires an array index; cannot auto-size arrays
+                let peek_ok, _, next_is_index, _, _ = next_path_segment(path, next_pos)
+                if !peek_ok || next_is_index : return false
+                let created = json.new_object()
+                map.set(key, created)
+                cur = created
+                pos = next_pos
+                continue
+            }
+            cur = next_val
+        } else {
+            return false
+        }
+        pos = next_pos
+    }
+    return false
+}
+
+fn lookup_path(root: json.Value, path: local &[u8]) (bool, json.Value) {
+    let n = path.length
+    if n == 0 : return (true, root)
+    let cur = root
+    let pos: uint = 0
+    while pos < n {
+        let ok, key, is_index, index, next_pos = next_path_segment(path, pos)
+        if !ok : return (false, null)
+        if is_index {
+            if !cur.is_array : return (false, null)
+            let arr = cur.array
+            if index >= arr.length : return (false, null)
+            cur = arr.get(index) ! return (false, null)
+        } else if cur.is_object {
+            cur = cur.object.get(key) ! return (false, null)
+        } else if cur.is_array {
+            let idx = parse_uint_key(key) ?? return (false, null)
+            let arr = cur.array
+            if idx >= arr.length : return (false, null)
+            cur = arr.get(idx) ! return (false, null)
+        } else {
+            return (false, null)
+        }
+        pos = next_pos
+    }
+    return (true, cur)
+}
+
+// Parses one path segment starting at `pos`.
+// Returns `(ok, key, is_bracket_index, index, next_pos)`.
+fn next_path_segment(path: local &[u8], pos: uint) (bool, String, bool, uint, uint) {
+    let n = path.length
+    if pos >= n : return (false, "", false, 0, n)
+    if path[pos] == '[' {
+        let i = pos + 1
+        if i >= n : return (false, "", false, 0, n)
+        let idx: uint = 0
+        let digits: uint = 0
+        while i < n && path[i] != ']' {
+            let ch = path[i]
+            if ch < '0' || ch > '9' : return (false, "", false, 0, n)
+            let d = (ch - '0').to(uint)
+            if idx > (uint.$max - d) / 10 : return (false, "", false, 0, n)
+            idx = idx * 10 + d
+            digits++
+            i++
+        }
+        if digits == 0 || i >= n || path[i] != ']' : return (false, "", false, 0, n)
+        let next = i + 1
+        if next < n {
+            if path[next] == '.' {
+                next++
+                if next >= n : return (false, "", false, 0, n)
+            } else if path[next] != '[' {
+                return (false, "", false, 0, n)
+            }
+        }
+        return (true, "", true, idx, next)
+    }
+
+    // Key segment up to unescaped `.` or `[`
+    let i = pos
+    let has_escape = false
+    while i < n {
+        let ch = path[i]
+        if ch == '\\' {
+            has_escape = true
+            i++
+            if i >= n : return (false, "", false, 0, n)
+            i++
+            continue
+        }
+        if ch == '.' || ch == '[' : break
+        i++
+    }
+    let key = ""
+    if !has_escape {
+        key = path.view(pos, i - pos).to_string()
+    } else {
+        let buf = ByteBuffer.new(i - pos)
+        let k = pos
+        while k < i {
+            if path[k] == '\\' && k + 1 < i : k++
+            buf.write_byte(path[k])
+            k++
+        }
+        key = buf.into_string()
+    }
+    let next = i
+    if next < n && path[next] == '.' {
+        next++
+        if next >= n : return (false, "", false, 0, n)
+    }
+    return (true, key, false, 0, next)
+}
+
+fn parse_uint_key(key: String) ?uint {
+    let n = key.length
+    if n == 0 : return null
+    let val: uint = 0
+    let i: uint = 0
+    while i < n {
+        let ch = key[i]
+        if ch < '0' || ch > '9' : return null
+        let d = (ch - '0').to(uint)
+        if val > (uint.$max - d) / 10 : return null
+        val = val * 10 + d
+        i++
+    }
+    return val
+}

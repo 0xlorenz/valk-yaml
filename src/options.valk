@@ -1,3 +1,5 @@
+use valk.json
+
 // Configuration options for YAML decoding and encoding.
 
 // Safe upper bound on nesting depth: Valk coroutines run on a 1 MiB stack, so requests larger
@@ -7,6 +9,29 @@ value MAX_DEPTH_CEILING (512)
 value MAX_NODES_DEFAULT (10_000_000)
 value MAX_ALIAS_EXPANSIONS_DEFAULT (100_000)
 value MAX_INPUT_BYTES_DEFAULT (64 * 1024 * 1024)
+
+/// YAML 1.2 scalar resolution schema.
++ enum Schema : u8 {
+    /// YAML 1.2 Core Schema (default): `null`/`~`/empty, `true`/`false`, decimal/octal/hex ints, floats/`.inf`/`.nan`.
+    core
+    /// YAML 1.2 JSON Schema: only `null`, `true`/`false`, and JSON-syntax decimal ints/floats resolve; `~`, `True`, `0x1f`, `.inf`, etc. stay strings.
+    json
+    /// YAML 1.2 Failsafe Schema: all untagged plain scalars remain strings.
+    failsafe
+}
+
+/// String quoting preference for YAML encoding.
++ enum QuoteStyle : u8 {
+    /// Plain when safe, literal block (`|`) for printable multiline strings, double-quoted otherwise (default).
+    auto
+    /// Plain when safe, literal block (`|`) for printable multiline strings, single-quoted (`'...'`) when quoting is needed (falls back to double-quoted for control characters).
+    single
+    /// Always double-quote strings (`"..."`). Combined with `flow_style: true`, produces JSON-compatible YAML.
+    double
+}
+
+/// Callback type for resolving custom or unknown YAML tags during decoding.
++ type TagResolver (fn(String, json.Value)(json.Value !Error))
 
 /// Limits and behavior flags for YAML decoding.
 ///
@@ -27,6 +52,10 @@ value MAX_INPUT_BYTES_DEFAULT (64 * 1024 * 1024)
     + deny_unknown_fields: bool (false)
     /// When `true`, `<<` merge keys merge referenced mappings into the enclosing mapping (default `true`). When `false`, `<<` is read as a regular key.
     + resolve_merge_keys: bool (true)
+    /// Scalar resolution schema (default `Schema.core`).
+    + schema: Schema (.core)
+    /// Optional resolver invoked for unknown or custom YAML tags (e.g. `!env`, `!point`). Receives `(resolved_tag, value)` and returns the replacement `json.Value`.
+    + tag_resolver: ?TagResolver (null)
 }
 
 /// Formatting and safety options for YAML encoding.
@@ -37,6 +66,18 @@ value MAX_INPUT_BYTES_DEFAULT (64 * 1024 * 1024)
     + sort_keys: bool (false)
     /// When `true`, every document (including the first) starts with `---\n` (default `false`).
     + explicit_start: bool (false)
+    /// When `true`, every document ends with `...\n` (default `false`).
+    + explicit_end: bool (false)
+    /// When `true`, emit all mappings and sequences in compact flow style (`{a: 1, b: [2, 3]}`) (default `false`).
+    + flow_style: bool (false)
+    /// Container nesting depth at or beyond which collections switch to flow style (`0` = disabled, default `0`).
+    + flow_level: uint (0)
+    /// String quoting preference (default `QuoteStyle.auto`).
+    + quote_style: QuoteStyle (.auto)
+    /// Preferred maximum line width for folding long single-line strings in block style (`0` = no wrapping, default `0`).
+    + line_width: uint (0)
+    /// When `true` (default), sequences under mapping keys are indented (`key:\n  - a`); when `false`, they sit at the key's indent (`key:\n- a`).
+    + indent_sequences: bool (true)
     /// Maximum container nesting depth (default `256`, clamped to `512`).
     + max_depth: uint (MAX_DEPTH_DEFAULT)
 }

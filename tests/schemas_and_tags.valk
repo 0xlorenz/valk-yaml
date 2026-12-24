@@ -1,0 +1,214 @@
+use yaml
+use valk.json
+
+test "Schema.json resolves strict JSON scalars only" {
+    let text = "
+null_ok: null
+tilde: ~
+null_cap: Null
+empty:
+bool_true: true
+bool_false: false
+bool_cap: True
+bool_upper: FALSE
+int_zero: 0
+int_neg: -42
+int_plus: +42
+int_leading_zero: 017
+int_hex: 0x1F
+int_oct: 0o17
+float_ok: 1.5
+float_exp: -2e3
+float_dot: .5
+float_trail: 1.
+float_inf: .inf
+float_nan: .nan
+explicit_int: !!int 0x10
+explicit_bool: !!bool True
+"
+    let doc = yaml.decode_with(text, yaml.DecodeOptions { schema: .json }) ! { println(E.message) assert(false) return }
+
+    assert(doc["null_ok"].is_null)
+    assert(doc["tilde"].is_string && doc["tilde"].string == "~")
+    assert(doc["null_cap"].is_string && doc["null_cap"].string == "Null")
+    assert(doc["empty"].is_null)
+    assert(doc["bool_true"].is_bool && doc["bool_true"].bool)
+    assert(doc["bool_false"].is_bool && !doc["bool_false"].bool)
+    assert(doc["bool_cap"].is_string && doc["bool_cap"].string == "True")
+    assert(doc["bool_upper"].is_string && doc["bool_upper"].string == "FALSE")
+    assert(doc["int_zero"].is_int && doc["int_zero"].int == 0)
+    assert(doc["int_neg"].is_int && doc["int_neg"].int == -42)
+    assert(doc["int_plus"].is_string && doc["int_plus"].string == "+42")
+    assert(doc["int_leading_zero"].is_string && doc["int_leading_zero"].string == "017")
+    assert(doc["int_hex"].is_string && doc["int_hex"].string == "0x1F")
+    assert(doc["int_oct"].is_string && doc["int_oct"].string == "0o17")
+    assert(doc["float_ok"].is_float && doc["float_ok"].float == 1.5)
+    assert(doc["float_exp"].is_float && doc["float_exp"].float == -2000.0)
+    assert(doc["float_dot"].is_string && doc["float_dot"].string == ".5")
+    assert(doc["float_trail"].is_string && doc["float_trail"].string == "1.")
+    assert(doc["float_inf"].is_string && doc["float_inf"].string == ".inf")
+    assert(doc["float_nan"].is_string && doc["float_nan"].string == ".nan")
+    // Explicit tags still take precedence
+    assert(doc["explicit_int"].is_int && doc["explicit_int"].int == 16)
+    assert(doc["explicit_bool"].is_bool && doc["explicit_bool"].bool)
+}
+
+test "Schema.failsafe keeps every untagged scalar as a string" {
+    let text = "
+n: null
+t: ~
+empty:
+b: true
+i: 42
+f: 1.5
+list: [1, true, null]
+tagged_int: !!int 99
+"
+    let doc = yaml.decode_with(text, yaml.DecodeOptions { schema: .failsafe }) ! { println(E.message) assert(false) return }
+
+    assert(doc["n"].is_string && doc["n"].string == "null")
+    assert(doc["t"].is_string && doc["t"].string == "~")
+    assert(doc["empty"].is_string && doc["empty"].string == "")
+    assert(doc["b"].is_string && doc["b"].string == "true")
+    assert(doc["i"].is_string && doc["i"].string == "42")
+    assert(doc["f"].is_string && doc["f"].string == "1.5")
+    assert(doc["list"][0].is_string && doc["list"][0].string == "1")
+    assert(doc["list"][1].is_string && doc["list"][1].string == "true")
+    assert(doc["list"][2].is_string && doc["list"][2].string == "null")
+    assert(doc["tagged_int"].is_int && doc["tagged_int"].int == 99)
+}
+
+test "Strict !!null, !!set, !!omap, and !!pairs validation" {
+    // Valid !!null forms
+    let nulls = yaml.decode("a: !!null ''\nb: !!null ~\nc: !!null null\nd: !!null Null\ne: !!null NULL\n") ! { println(E.message) assert(false) return }
+    assert(nulls["a"].is_null && nulls["b"].is_null && nulls["c"].is_null && nulls["d"].is_null && nulls["e"].is_null)
+
+    // Invalid !!null throws .type
+    let bad_null = false
+    yaml.decode("a: !!null hello\n") ! {
+        assert(E is .type)
+        bad_null = true
+    }
+    assert(bad_null)
+
+    // Valid !!set
+    let set_doc = yaml.decode("s: !!set\n  ? alpha\n  ? beta\nf: !!set {x: null, y: ~}\n") ! { println(E.message) assert(false) return }
+    assert(set_doc["s"].has("alpha") && set_doc["s"]["alpha"].is_null)
+    assert(set_doc["s"].has("beta") && set_doc["s"]["beta"].is_null)
+    assert(set_doc["f"].has("x") && set_doc["f"].has("y"))
+
+    // Invalid !!set (non-null value)
+    let bad_set = false
+    yaml.decode("s: !!set {a: 1}\n") ! {
+        assert(E is .type)
+        bad_set = true
+    }
+    assert(bad_set)
+
+    // Valid !!omap
+    let omap = yaml.decode("m: !!omap\n  - first: 1\n  - second: 2\n") ! { println(E.message) assert(false) return }
+    assert(omap["m"].array.length == 2)
+    assert(omap["m"][0]["first"].int == 1 && omap["m"][1]["second"].int == 2)
+
+    // Duplicate key in !!omap throws .duplicate
+    let dup_omap = false
+    yaml.decode("m: !!omap [a: 1, a: 2]\n") ! {
+        assert(E is .duplicate)
+        dup_omap = true
+    }
+    assert(dup_omap)
+
+    // Non-single-key mapping in !!omap throws .type
+    let bad_omap = false
+    yaml.decode("m: !!omap [{a: 1, b: 2}]\n") ! {
+        assert(E is .type)
+        bad_omap = true
+    }
+    assert(bad_omap)
+
+    // Valid !!pairs (duplicate keys allowed)
+    let pairs = yaml.decode("p: !!pairs [a: 1, b: 2, a: 3]\n") ! { println(E.message) assert(false) return }
+    assert(pairs["p"].array.length == 3 && pairs["p"][2]["a"].int == 3)
+
+    // Invalid !!pairs entry throws .type
+    let bad_pairs = false
+    yaml.decode("p: !!pairs [1, 2]\n") ! {
+        assert(E is .type)
+        bad_pairs = true
+    }
+    assert(bad_pairs)
+}
+
+test "Primary %TAG ! with bare ! non-specific tag and verbatim tag validation" {
+    let text = "\%TAG ! tag:example.com,2000:\n---\nbare: ! 123\nlocal: !thing 456\n"
+    let seen_tags = Array[String]{}
+    let opts = yaml.DecodeOptions {
+        tag_resolver: fn(tag: String, value: json.Value) json.Value !yaml.Error {
+            seen_tags.append(tag)
+            return json.new_string(tag + "=" + value.string)
+        }
+    }
+    let doc = yaml.decode_with(text, opts) ! { println(E.message) assert(false) return }
+    // Bare `!` is non-specific and MUST NOT expand via `%TAG !`
+    assert(doc["bare"].string == "123")
+    assert(doc["local"].string == "tag:example.com,2000:thing=456")
+    assert(seen_tags.length == 1 && seen_tags[0] == "tag:example.com,2000:thing")
+
+    // Empty and whitespace verbatim tags fail
+    let empty_v = false
+    yaml.decode("a: !<> 1\n") ! {
+        assert(E is .syntax)
+        empty_v = true
+    }
+    assert(empty_v)
+
+    let space_v = false
+    yaml.decode("a: !<bad tag> 1\n") ! {
+        assert(E is .syntax)
+        space_v = true
+    }
+    assert(space_v)
+}
+
+test "Custom TagResolver transforms scalars, collections, anchors, and propagates errors" {
+    let resolver: yaml.TagResolver = fn(tag: String, value: json.Value) json.Value !yaml.Error {
+        if tag == "!upper" {
+            if !value.is_string : throw .type("!upper expects a string", 0, 0)
+            return json.new_string(value.string.upper())
+        }
+        if tag == "!sum" {
+            if !value.is_array : throw .type("!sum expects a sequence", 0, 0)
+            let total: int = 0
+            each value.array as item : total += item.int
+            return json.new_int(total)
+        }
+        if tag == "!pair" {
+            let obj = json.new_object()
+            obj.set("raw", value)
+            return obj
+        }
+        return value
+    }
+
+    let text = "
+shout: &s !upper hello
+echo: *s
+total: !sum [10, 20, 12]
+wrapped: !pair abc
+"
+    let doc = yaml.decode_with(text, yaml.DecodeOptions { tag_resolver: resolver }) ! { println(E.message) assert(false) return }
+    assert(doc["shout"].string == "HELLO")
+    assert(doc["echo"].string == "HELLO")
+    assert(doc["total"].int == 42)
+    // Verify tag_resolver was only invoked once even when scalar resolver returns an object
+    assert(doc["wrapped"].is_object && doc["wrapped"]["raw"].string == "abc")
+
+    // Error propagation from custom tag resolver
+    let failed = false
+    yaml.decode_with("bad: !sum 123\n", yaml.DecodeOptions { tag_resolver: resolver }) ! {
+        assert(E is .type)
+        assert(E.message == "!sum expects a sequence")
+        failed = true
+    }
+    assert(failed)
+}

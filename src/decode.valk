@@ -1,5 +1,7 @@
 use valk.json
 
+- type ByteView (local &[u8])
+
 /// One YAML document yielded by `Reader.next`.
 ///
 /// Wraps `value` so a YAML document whose value is `null` (such as `---\nnull\n`) is distinct
@@ -76,6 +78,33 @@ use valk.json
         this.doc_index = 0
     }
 
+    /// Rebinds the reader to a new `String` stream without reallocating its internal parser buffers.
+    + fn reset_with(text: String) {
+        let raw_len = text.length
+        let trimmed = has_utf8_bom(text) ? text.range(3, raw_len - 3) : text
+        this.source = trimmed.view()
+        this.bom_offset = 0
+        this.raw_length = raw_len
+        this.parser.reset_for(trimmed)
+        this.started = false
+        this.eof = false
+        this.indent = -1
+        this.doc_index = 0
+    }
+
+    /// Rebinds the reader to a new owned byte slice without reallocating its internal parser buffers.
+    + fn reset_bytes(data: &[u8]) {
+        let raw_len = data.length
+        this.source = data
+        this.bom_offset = has_utf8_bom(data) ? 3 : 0
+        this.raw_length = raw_len
+        this.parser.reset_for(null)
+        this.started = false
+        this.eof = false
+        this.indent = -1
+        this.doc_index = 0
+    }
+
     /// Reads and returns the next document, or `null` at the end of the stream.
     + fn next() ?Document !Error {
         if this.eof : return null
@@ -107,9 +136,87 @@ use valk.json
     }
 }
 
+/// Reusable YAML decoder that keeps its internal scratch buffer and lookup maps across calls.
+///
+/// Use in hot loops parsing many YAML payloads to avoid per-call parser allocations.
+///
+/// ```valk
+/// let dec = yaml.Decoder.new()
+/// each payloads as raw {
+///     let doc = dec.decode(raw) ! panic(E.message)
+/// }
+/// ```
++ class Decoder {
+    - options: DecodeOptions
+    - parser: Parser
+
+    /// Creates a reusable decoder configured with `options`.
+    + static fn new(options: DecodeOptions (DecodeOptions{})) Decoder {
+        return Decoder {
+            options: options
+            parser: Parser.new(null, options)
+        }
+    }
+
+    /// Clears internal buffers and anchor state while preserving allocated capacity.
+    + fn reset() {
+        this.parser.reset_for(null)
+    }
+
+    /// Reads one YAML document from a `String` or borrowed byte slice (`local &[u8]`).
+    + fn decode(text: String | local &[u8]) json.Value !Error {
+        let documents = this.parse_input(text, true) !>
+        if documents.length == 0 : return null
+        return documents.get(0) ! null
+    }
+
+    /// Reads every YAML document from a `String` or borrowed byte slice (`local &[u8]`).
+    + fn decode_all(text: String | local &[u8]) Array[json.Value] !Error {
+        return this.parse_input(text, false) !>
+    }
+
+    /// Reads one YAML document from a `String` or borrowed byte slice into `T`.
+    + fn decode_to[T](text: String | local &[u8]) T !Error {
+        let doc = this.decode(text) !>
+        return value_to[T](doc, "", this.options.deny_unknown_fields) !>
+    }
+
+    /// Reads every YAML document from a `String` or borrowed byte slice into an `Array[T]`.
+    + fn decode_all_to[T](text: String | local &[u8]) Array[T] !Error {
+        let documents = this.decode_all(text) !>
+        let result = Array[T]{}
+        each documents as doc {
+            result.append(value_to[T](doc, "", this.options.deny_unknown_fields) !>)
+        }
+        return result
+    }
+
+    fn parse_input(input: String | local &[u8], single: bool) Array[json.Value] !Error {
+        match input {
+            String as s => {
+                if this.options.max_input_bytes > 0 && s.length > this.options.max_input_bytes {
+                    throw .limit("Input exceeds " + this.options.max_input_bytes + " bytes", 1, 1)
+                }
+                let source = has_utf8_bom(s) ? s.range(3, s.length - 3) : s
+                this.parser.reset_for(source)
+                return parse_stream_with_parser(this.parser, source.view(), single) !>
+            }
+            ByteView as b => {
+                if this.options.max_input_bytes > 0 && b.length > this.options.max_input_bytes {
+                    throw .limit("Input exceeds " + this.options.max_input_bytes + " bytes", 1, 1)
+                }
+                let src = has_utf8_bom(b) ? b.view(3, b.length - 3) : b
+                this.parser.reset_for(null)
+                return parse_stream_with_parser(this.parser, src, single) !>
+            }
+        }
+    }
+}
+
 /// Reads one YAML document and returns it as a `json.Value`, so everything that works with JSON
 /// works with it.
 ///
+/// Accepts a `String` or any borrowed byte slice (`local &[u8]`, including `ByteBuffer` and `[u8]`).
 /// Scalars follow YAML 1.2's core schema: `null`, `~` and nothing are null, `true`/`false` are
 /// bools, `12`, `0x1f` and `0o17` are integers, `1.5`, `1e3`, `.inf` and `.nan` are floats, and
 /// anything else, or anything quoted, is a string. Mapping keys are strings, as written. An
@@ -119,13 +226,13 @@ use valk.json
 /// let config = yaml.decode(fs.read("config.yaml") !!) ! panic("%{E.message}")
 /// println(config["server"]["port"].int)
 /// ```
-+ fn decode(text: String) json.Value !Error {
++ fn decode(text: String | local &[u8]) json.Value !Error {
     return decode_with(text, DecodeOptions{}) !>
 }
 
 /// Reads one YAML document using custom `DecodeOptions`.
-+ fn decode_with(text: String, options: DecodeOptions) json.Value !Error {
-    let documents = parse_stream_string(text, options, true) !>
++ fn decode_with(text: String | local &[u8], options: DecodeOptions) json.Value !Error {
+    let documents = parse_stream_input(text, options, true) !>
     if documents.length == 0 : return null
     return documents.get(0) ! null
 }
@@ -137,20 +244,20 @@ use valk.json
     return documents.get(0) ! null
 }
 
-/// Reads every document in a YAML text, the ones that `---` starts.
+/// Reads every document in a YAML text or byte slice, the ones that `---` starts.
 ///
 /// ```valk
 /// each yaml.decode_all(text) ! panic("%{E.message}") as document {
 ///     println(document["kind"].string)
 /// }
 /// ```
-+ fn decode_all(text: String) Array[json.Value] !Error {
++ fn decode_all(text: String | local &[u8]) Array[json.Value] !Error {
     return decode_all_with(text, DecodeOptions{}) !>
 }
 
-/// Reads every document in a YAML text using custom `DecodeOptions`.
-+ fn decode_all_with(text: String, options: DecodeOptions) Array[json.Value] !Error {
-    return parse_stream_string(text, options, false) !>
+/// Reads every document in a YAML text or byte slice using custom `DecodeOptions`.
++ fn decode_all_with(text: String | local &[u8], options: DecodeOptions) Array[json.Value] !Error {
+    return parse_stream_input(text, options, false) !>
 }
 
 /// Reads every document directly from a borrowed byte slice without copying the input.
@@ -175,12 +282,12 @@ use valk.json
 ///
 /// let settings = yaml.decode_to[Settings](text) ! panic("%{E.message}")
 /// ```
-+ fn decode_to[T](text: String) T !Error {
++ fn decode_to[T](text: String | local &[u8]) T !Error {
     return decode_to_with[T](text, DecodeOptions{}) !>
 }
 
 /// Reads one YAML document into `T` using custom `DecodeOptions` (such as `deny_unknown_fields`).
-+ fn decode_to_with[T](text: String, options: DecodeOptions) T !Error {
++ fn decode_to_with[T](text: String | local &[u8], options: DecodeOptions) T !Error {
     let document = decode_with(text, options) !>
     return value_to[T](document, "", options.deny_unknown_fields) !>
 }
@@ -191,13 +298,13 @@ use valk.json
     return value_to[T](document, "", options.deny_unknown_fields) !>
 }
 
-/// Reads every document in a multi-document YAML text into an `Array[T]`.
-+ fn decode_all_to[T](text: String) Array[T] !Error {
+/// Reads every document in a multi-document YAML text or byte slice into an `Array[T]`.
++ fn decode_all_to[T](text: String | local &[u8]) Array[T] !Error {
     return decode_all_to_with[T](text, DecodeOptions{}) !>
 }
 
-/// Reads every document in a multi-document YAML text into an `Array[T]` using custom `DecodeOptions`.
-+ fn decode_all_to_with[T](text: String, options: DecodeOptions) Array[T] !Error {
+/// Reads every document in a multi-document YAML text or byte slice into an `Array[T]` using custom `DecodeOptions`.
++ fn decode_all_to_with[T](text: String | local &[u8], options: DecodeOptions) Array[T] !Error {
     let documents = decode_all_with(text, options) !>
     let result = Array[T]{}
     each documents as doc {
@@ -220,6 +327,13 @@ fn has_utf8_bom(data: local &[u8]) bool {
     return data.length >= 3 && data[0] == 0xef && data[1] == 0xbb && data[2] == 0xbf
 }
 
+fn parse_stream_input(input: String | local &[u8], options: DecodeOptions, single: bool) Array[json.Value] !Error {
+    match input {
+        String as s => return parse_stream_string(s, options, single) !>
+        ByteView as b => return parse_stream_bytes(b, null, options, single) !>
+    }
+}
+
 fn parse_stream_string(text: String, options: DecodeOptions, single: bool) Array[json.Value] !Error {
     if options.max_input_bytes > 0 && text.length > options.max_input_bytes {
         throw .limit("Input exceeds " + options.max_input_bytes + " bytes", 1, 1)
@@ -239,6 +353,10 @@ fn parse_stream_bytes(data: local &[u8], owned_text: ?String, options: DecodeOpt
 
 fn parse_stream_prepared(src: local &[u8], owned_text: ?String, options: DecodeOptions, single: bool) Array[json.Value] !Error {
     let p = Parser.new(owned_text, options)
+    return parse_stream_with_parser(p, src, single) !>
+}
+
+fn parse_stream_with_parser(p: Parser, src: local &[u8], single: bool) Array[json.Value] !Error {
     let documents = Array[json.Value]{}
     let indent = p.scan_lines(src) !>
     while true {

@@ -1,10 +1,11 @@
 use valk.io
 use valk.json
 
-// Placement contexts for block-style encoding
+// Placement contexts for encoding
 value CTX_DOC (0)
 value CTX_MAP_VAL (1)
 value CTX_SEQ_ITEM (2)
+value CTX_FLOW (3)
 
 // Thread-local scratch buffer reused by `encode_in` / `encode_of_in` when not reentering
 global scratch_buf: ByteBuffer (.new(256))
@@ -50,8 +51,16 @@ global scratch_busy: bool (false)
         this.stack.clear()
     }
 
+    /// Rebinds the writer to a new `io.Writer` target and resets the document counter, reusing
+    /// internal scratch buffers.
+    + fn reset_out(out: io.Writer) {
+        this.out = out
+        this.reset()
+    }
+
     /// Writes one `json.Value` document, emitting `---` between documents (or before the first when
-    /// `options.explicit_start` is true), and returns the bytes written.
+    /// `options.explicit_start` is true) and `...` when `options.explicit_end` is true, and returns
+    /// the bytes written.
     + fn write(value: json.Value) uint !io.IoError {
         let need_sep = this.count > 0 || this.options.explicit_start
         this.stack.clear()
@@ -61,6 +70,7 @@ global scratch_busy: bool (false)
                 if need_sep : dest.write("---\n")
                 let enc = Encoder.with_stack(dest, this.options, false, this.stack)
                 enc.write_json_value(value, 0, CTX_DOC) ! {}
+                if this.options.explicit_end : dest.write("...\n")
                 this.stack.clear()
                 this.count++
                 return dest.length - before
@@ -70,6 +80,7 @@ global scratch_busy: bool (false)
                 if need_sep : this.buf.write("---\n")
                 let enc = Encoder.with_stack(this.buf, this.options, false, this.stack)
                 enc.write_json_value(value, 0, CTX_DOC) ! {}
+                if this.options.explicit_end : this.buf.write("...\n")
                 this.stack.clear()
                 io.write_all(this.out, this.buf) !>
                 this.count++
@@ -89,6 +100,7 @@ global scratch_busy: bool (false)
                 if need_sep : dest.write("---\n")
                 let enc = Encoder.with_stack(dest, this.options, false, this.stack)
                 enc.write_typed(value, 0, CTX_DOC) ! {}
+                if this.options.explicit_end : dest.write("...\n")
                 this.stack.clear()
                 this.count++
                 return dest.length - before
@@ -98,6 +110,7 @@ global scratch_busy: bool (false)
                 if need_sep : this.buf.write("---\n")
                 let enc = Encoder.with_stack(this.buf, this.options, false, this.stack)
                 enc.write_typed(value, 0, CTX_DOC) ! {}
+                if this.options.explicit_end : this.buf.write("...\n")
                 this.stack.clear()
                 io.write_all(this.out, this.buf) !>
                 this.count++
@@ -146,6 +159,7 @@ global scratch_busy: bool (false)
         out.truncate(before)
         throw E
     }
+    if options.explicit_end : out.write("...\n")
     return out.length - before
 }
 
@@ -219,6 +233,7 @@ global scratch_busy: bool (false)
             out.truncate(before)
             throw E
         }
+        if options.explicit_end : out.write("...\n")
     }
     return out.length - before
 }
@@ -266,6 +281,7 @@ global scratch_busy: bool (false)
         out.truncate(before)
         throw E
     }
+    if options.explicit_end : out.write("...\n")
     return out.length - before
 }
 
@@ -338,6 +354,7 @@ global scratch_busy: bool (false)
             out.truncate(before)
             throw E
         }
+        if options.explicit_end : out.write("...\n")
     }
     return out.length - before
 }
@@ -376,6 +393,11 @@ class Encoder {
     out: ByteBuffer
     step: uint (2)
     sort_keys: bool (false)
+    flow_style: bool (false)
+    flow_level: uint (0)
+    quote_style: QuoteStyle (.auto)
+    line_width: uint (0)
+    indent_sequences: bool (true)
     max_depth: uint (MAX_DEPTH_DEFAULT)
     strict: bool (false)
     depth: uint (0)
@@ -386,6 +408,11 @@ class Encoder {
             out: out
             step: effective_encode_indent(options.indent)
             sort_keys: options.sort_keys
+            flow_style: options.flow_style
+            flow_level: options.flow_level
+            quote_style: options.quote_style
+            line_width: options.line_width
+            indent_sequences: options.indent_sequences
             max_depth: effective_encode_depth(options.max_depth)
             strict: strict
             stack: Array[uint]{}
@@ -397,6 +424,11 @@ class Encoder {
             out: out
             step: effective_encode_indent(options.indent)
             sort_keys: options.sort_keys
+            flow_style: options.flow_style
+            flow_level: options.flow_level
+            quote_style: options.quote_style
+            line_width: options.line_width
+            indent_sequences: options.indent_sequences
             max_depth: effective_encode_depth(options.max_depth)
             strict: strict
             stack: stack
@@ -406,6 +438,10 @@ class Encoder {
     fn reset() {
         this.depth = 0
         this.stack.clear()
+    }
+
+    fn in_flow() bool {
+        return this.flow_style || (this.flow_level > 0 && this.depth >= this.flow_level)
     }
 
     // Returns 0 = ok, 1 = cycle marker, 2 = depth marker. Throws `.limit` in strict mode.
@@ -430,33 +466,95 @@ class Encoder {
 
     fn write_guard_marker(guard: u8, ctx: u8) {
         let marker = guard == 1 ? "(recursion)" : "(too deep)"
+        if ctx == CTX_FLOW {
+            write_string_styled(this.out, marker, true, this.quote_style)
+            return
+        }
         if ctx != CTX_DOC : this.out.write_byte(' ')
-        write_string(this.out, marker)
+        write_string_styled(this.out, marker, false, this.quote_style)
         this.out.write_byte('\n')
     }
 
     fn write_empty_map(ctx: u8) {
-        if ctx == CTX_DOC : this.out.write("{}\n")
+        if ctx == CTX_FLOW : this.out.write("{}")
+        else if ctx == CTX_DOC : this.out.write("{}\n")
         else : this.out.write(" {}\n")
     }
 
     fn write_empty_seq(ctx: u8) {
-        if ctx == CTX_DOC : this.out.write("[]\n")
+        if ctx == CTX_FLOW : this.out.write("[]")
+        else if ctx == CTX_DOC : this.out.write("[]\n")
         else : this.out.write(" []\n")
     }
 
     fn write_scalar_null(ctx: u8) {
+        if ctx == CTX_FLOW {
+            this.out.write("null")
+            return
+        }
         if ctx != CTX_DOC : this.out.write_byte(' ')
         this.out.write("null\n")
     }
 
+    fn write_scalar_int(number: int, ctx: u8) {
+        if ctx == CTX_FLOW {
+            this.out.write_int_ascii(number)
+            return
+        }
+        if ctx != CTX_DOC : this.out.write_byte(' ')
+        this.out.write_int_ascii(number)
+        this.out.write_byte('\n')
+    }
+
+    fn write_scalar_uint(number: uint, ctx: u8) {
+        if ctx == CTX_FLOW {
+            this.out.write_uint_ascii(number)
+            return
+        }
+        if ctx != CTX_DOC : this.out.write_byte(' ')
+        this.out.write_uint_ascii(number)
+        this.out.write_byte('\n')
+    }
+
+    fn write_scalar_float(number: float, ctx: u8) {
+        if ctx == CTX_FLOW {
+            write_float(this.out, number)
+            return
+        }
+        if ctx != CTX_DOC : this.out.write_byte(' ')
+        write_float(this.out, number)
+        this.out.write_byte('\n')
+    }
+
+    fn write_scalar_bool(yes: bool, ctx: u8) {
+        if ctx == CTX_FLOW {
+            this.out.write(yes ? "true" : "false")
+            return
+        }
+        if ctx != CTX_DOC : this.out.write_byte(' ')
+        this.out.write(yes ? "true\n" : "false\n")
+    }
+
     fn write_scalar_str(text: String, indent: uint, ctx: u8) {
+        if ctx == CTX_FLOW {
+            write_string_styled(this.out, text, true, this.quote_style)
+            return
+        }
+        if this.quote_style == .double {
+            if ctx != CTX_DOC : this.out.write_byte(' ')
+            write_double_quoted(this.out, text)
+            this.out.write_byte('\n')
+            return
+        }
         if ctx == CTX_DOC {
             if is_literal_ok(text) && !needs_indent_indicator(text) {
                 write_literal(this.out, text, this.step, this.step)
                 return
             }
-            write_string(this.out, text)
+            if this.line_width > 0 && try_write_folded(this.out, text, this.step, this.line_width, false) {
+                return
+            }
+            write_string_styled(this.out, text, false, this.quote_style)
             this.out.write_byte('\n')
             return
         }
@@ -465,8 +563,11 @@ class Encoder {
             write_literal(this.out, text, indent + this.step, this.step)
             return
         }
+        if this.line_width > 0 && try_write_folded(this.out, text, indent + this.step, this.line_width, true) {
+            return
+        }
         this.out.write_byte(' ')
-        write_string(this.out, text)
+        write_string_styled(this.out, text, false, this.quote_style)
         this.out.write_byte('\n')
     }
 
@@ -482,18 +583,13 @@ class Encoder {
                 this.write_scalar_str(text, indent, ctx)
             }
             int as number => {
-                if ctx != CTX_DOC : this.out.write_byte(' ')
-                this.out.write_int_ascii(number)
-                this.out.write_byte('\n')
+                this.write_scalar_int(number, ctx)
             }
             float as number => {
-                if ctx != CTX_DOC : this.out.write_byte(' ')
-                write_float(this.out, number)
-                this.out.write_byte('\n')
+                this.write_scalar_float(number, ctx)
             }
             bool as yes => {
-                if ctx != CTX_DOC : this.out.write_byte(' ')
-                this.out.write(yes ? "true\n" : "false\n")
+                this.write_scalar_bool(yes, ctx)
             }
             default => {
                 this.write_scalar_null(ctx)
@@ -513,6 +609,35 @@ class Encoder {
             this.leave_container(node_id)
             return
         }
+        if ctx == CTX_FLOW || this.in_flow() {
+            if ctx == CTX_MAP_VAL || ctx == CTX_SEQ_ITEM : this.out.write_byte(' ')
+            this.out.write_byte('{')
+            if this.sort_keys {
+                let keys = Array[String]{}
+                each object as _, key : keys.append(key)
+                keys.sort()
+                each keys as key, index {
+                    if index > 0 : this.out.write(", ")
+                    write_string_styled(this.out, key, true, this.quote_style)
+                    this.out.write(": ")
+                    let child = object.get(key) ! null
+                    this.write_json_value(child, indent, CTX_FLOW) !>
+                }
+            } else {
+                let first = true
+                each object as child, key {
+                    if !first : this.out.write(", ")
+                    first = false
+                    write_string_styled(this.out, key, true, this.quote_style)
+                    this.out.write(": ")
+                    this.write_json_value(child, indent, CTX_FLOW) !>
+                }
+            }
+            this.out.write_byte('}')
+            if ctx != CTX_FLOW : this.out.write_byte('\n')
+            this.leave_container(node_id)
+            return
+        }
         let child_indent = indent
         let inline = false
         if ctx == CTX_MAP_VAL {
@@ -529,7 +654,7 @@ class Encoder {
             keys.sort()
             each keys as key, index {
                 if index > 0 || !inline : this.out.fill(' ', child_indent)
-                write_string(this.out, key)
+                write_string_styled(this.out, key, false, this.quote_style)
                 this.out.write_byte(':')
                 let child = object.get(key) ! null
                 this.write_json_value(child, child_indent, CTX_MAP_VAL) !>
@@ -539,7 +664,7 @@ class Encoder {
             each object as child, key {
                 if !first || !inline : this.out.fill(' ', child_indent)
                 first = false
-                write_string(this.out, key)
+                write_string_styled(this.out, key, false, this.quote_style)
                 this.out.write_byte(':')
                 this.write_json_value(child, child_indent, CTX_MAP_VAL) !>
             }
@@ -559,11 +684,23 @@ class Encoder {
             this.leave_container(node_id)
             return
         }
+        if ctx == CTX_FLOW || this.in_flow() {
+            if ctx == CTX_MAP_VAL || ctx == CTX_SEQ_ITEM : this.out.write_byte(' ')
+            this.out.write_byte('[')
+            each array as item, index {
+                if index > 0 : this.out.write(", ")
+                this.write_json_value(item, indent, CTX_FLOW) !>
+            }
+            this.out.write_byte(']')
+            if ctx != CTX_FLOW : this.out.write_byte('\n')
+            this.leave_container(node_id)
+            return
+        }
         let child_indent = indent
         let inline = false
         if ctx == CTX_MAP_VAL {
             this.out.write_byte('\n')
-            child_indent = indent + this.step
+            child_indent = this.indent_sequences ? indent + this.step : indent
         } else if ctx == CTX_SEQ_ITEM {
             this.out.write_byte(' ')
             child_indent = indent + 2
@@ -688,11 +825,115 @@ fn needs_indent_indicator(text: String) bool {
     return false
 }
 
-fn write_string(out: ByteBuffer, text: String) {
-    if is_plain_ok(text) {
+// Emits a long single-line printable string as a folded block scalar (`>-`) wrapped at single spaces.
+// Returns `false` if the string cannot round-trip cleanly as a folded block or does not need wrapping.
+fn try_write_folded(out: ByteBuffer, text: String, indent: uint, line_width: uint, leading_space: bool) bool {
+    let n = text.length
+    let max_content: uint = line_width > indent ? line_width - indent : 20
+    if n <= max_content : return false
+    if text[0] == ' ' || text[0] == '\t' || text[n - 1] == ' ' || text[n - 1] == '\t' : return false
+    let has_space = false
+    let i: uint = 0
+    while i < n {
+        let ch = text[i]
+        if ch < 0x20 || ch == 0x7f : return false
+        if ch == ' ' {
+            if i + 1 < n && text[i + 1] == ' ' : return false
+            has_space = true
+        }
+        if ch == 0xc2 && i + 1 < n && text[i + 1] >= 0x80 && text[i + 1] <= 0x9f : return false
+        if ch == 0xe2 && i + 2 < n && text[i + 1] == 0x80 && (text[i + 2] == 0xa8 || text[i + 2] == 0xa9) : return false
+        if ch == 0xef && i + 2 < n && text[i + 1] == 0xbb && text[i + 2] == 0xbf : return false
+        i++
+    }
+    if !has_space : return false
+    // Ensure at least two lines will be produced
+    let first_break = find_wrap_break(text, 0, max_content)
+    if first_break >= n : return false
+
+    if leading_space : out.write_byte(' ')
+    out.write(">-\n")
+    let start: uint = 0
+    while start < n {
+        let cut = find_wrap_break(text, start, max_content)
+        out.fill(' ', indent)
+        out.write(text.view(start, cut - start))
+        out.write_byte('\n')
+        start = cut < n ? cut + 1 : n
+    }
+    return true
+}
+
+// Finds the byte offset of the space at which to break `text` starting at `start`, keeping the
+// segment within `max_len` bytes where possible. Returns `text.length` if the remainder fits.
+fn find_wrap_break(text: String, start: uint, max_len: uint) uint {
+    let n = text.length
+    if n - start <= max_len : return n
+    let limit = start + max_len
+    let last_space: uint = 0
+    let i = start
+    while i <= limit && i < n {
+        if text[i] == ' ' : last_space = i
+        i++
+    }
+    if last_space > start : return last_space
+    // Single word exceeds `max_len`: advance to the next space or end
+    i = limit
+    while i < n && text[i] != ' ' : i++
+    return i
+}
+
+fn write_string_styled(out: ByteBuffer, text: String, flow: bool, style: QuoteStyle) {
+    if style == .double {
+        write_double_quoted(out, text)
+        return
+    }
+    let plain_ok = flow ? is_flow_plain_ok(text) : is_plain_ok(text)
+    if plain_ok {
         out.write(text)
         return
     }
+    if style == .single && is_single_quote_ok(text) {
+        write_single_quoted(out, text)
+        return
+    }
+    write_double_quoted(out, text)
+}
+
+fn write_single_quoted(out: ByteBuffer, text: String) {
+    out.write_byte('\'')
+    let n = text.length
+    let run: uint = 0
+    let i: uint = 0
+    while i < n {
+        if text[i] == '\'' {
+            out.write(text.view(run, i - run))
+            out.write("''")
+            i++
+            run = i
+            continue
+        }
+        i++
+    }
+    out.write(text.view(run, n - run))
+    out.write_byte('\'')
+}
+
+fn is_single_quote_ok(text: String) bool {
+    let n = text.length
+    let i: uint = 0
+    while i < n {
+        let ch = text[i]
+        if ch < 0x20 || ch == 0x7f : return false
+        if ch == 0xc2 && i + 1 < n && text[i + 1] >= 0x80 && text[i + 1] <= 0x9f : return false
+        if ch == 0xe2 && i + 2 < n && text[i + 1] == 0x80 && (text[i + 2] == 0xa8 || text[i + 2] == 0xa9) : return false
+        if ch == 0xef && i + 2 < n && text[i + 1] == 0xbb && text[i + 2] == 0xbf : return false
+        i++
+    }
+    return true
+}
+
+fn write_double_quoted(out: ByteBuffer, text: String) {
     out.write_byte('"')
     let n = text.length
     let run: uint = 0
@@ -797,6 +1038,18 @@ fn write_string(out: ByteBuffer, text: String) {
 fn hex_digit(value: u8) u8 {
     if value < 10 : return '0' + value
     return 'a' + (value - 10)
+}
+
+// Whether `text` reads back as itself without quotes in flow style (no flow indicators allowed)
+fn is_flow_plain_ok(text: String) bool {
+    if !is_plain_ok(text) : return false
+    let n = text.length
+    let i: uint = 0
+    while i < n {
+        if is_flow_indicator(text[i]) : return false
+        i++
+    }
+    return true
 }
 
 // Whether `text` reads back as itself without quotes, to YAML 1.2 and to YAML 1.1 readers

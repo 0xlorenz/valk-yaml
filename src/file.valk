@@ -1,0 +1,62 @@
+use valk.fs
+use valk.json
+
+/// Reads and decodes a single YAML document from `path`.
++ fn decode_file(path: String, options: DecodeOptions (DecodeOptions{})) json.Value !FileError {
+    let text = fs.read(path) !>
+    return decode_with(text, options) !>
+}
+
+/// Reads and decodes a single YAML document from `path` directly into `T`.
++ fn decode_file_to[T](path: String, options: DecodeOptions (DecodeOptions{})) T !FileError {
+    let text = fs.read(path) !>
+    return decode_to_with[T](text, options) !>
+}
+
+/// Reads and decodes all YAML documents from `path`.
++ fn decode_all_file(path: String, options: DecodeOptions (DecodeOptions{})) Array[json.Value] !FileError {
+    let text = fs.read(path) !>
+    return decode_all_with(text, options) !>
+}
+
+/// Reads and decodes all YAML documents from `path` into an `Array[T]`.
++ fn decode_all_file_to[T](path: String, options: DecodeOptions (DecodeOptions{})) Array[T] !FileError {
+    let text = fs.read(path) !>
+    return decode_all_to_with[T](text, options) !>
+}
+
+/// Encodes `value` as YAML and writes it to `path`.
++ fn encode_file(path: String, value: json.Value, options: EncodeOptions (EncodeOptions{})) !FileError {
+    let out = ByteBuffer.new(256)
+    encode_into(value, out, options) !>
+    fs.write(path, out) !>
+}
+
+/// Encodes a typed value directly as YAML and writes it to `path`.
++ fn encode_of_file(path: String, value: $T, options: EncodeOptions (EncodeOptions{})) !FileError {
+    let out = ByteBuffer.new(256)
+    encode_of_into(value, out, options) !>
+    fs.write(path, out) !>
+}
+
+/// Encodes several YAML documents and writes them to `path`.
++ fn encode_all_file(path: String, documents: Array[json.Value], options: EncodeOptions (EncodeOptions{})) !FileError {
+    let out = ByteBuffer.new(256)
+    encode_all_into(documents, out, options) !>
+    fs.write(path, out) !>
+}
+
+/// Encodes an array of typed values as a multi-document YAML stream and writes it to `path`.
++ fn encode_all_of_file[T](path: String, items: Array[T], options: EncodeOptions (EncodeOptions{})) !FileError {
+    let out = ByteBuffer.new(256)
+    encode_all_of_into[T](items, out, options) !>
+    fs.write(path, out) !>
+}
+
+extend Reader {
+    /// Creates a streaming reader over the contents of the YAML file at `path`.
+    + static fn from_file(path: String, options: DecodeOptions (DecodeOptions{})) Reader !FileError {
+        let text = fs.read(path) !>
+        return Reader.new(text, options)
+    }
+}

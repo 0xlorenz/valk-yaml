@@ -3,7 +3,7 @@
 YAML for [Valk](https://valk-lang.dev): reading and writing YAML 1.2, straight into and out of
 your own classes. Purely written in Valk, with no os-package dependencies.
 
-Requires Valk 0.9.1 or newer.
+Requires Valk 0.12.0 or newer.
 
 ## Install
 
@@ -43,7 +43,8 @@ error names the key: `'server.host' is missing`, `'server.port' should be an int
 the field`, or `Document should be a mapping`. A `time.DateTime` field takes a YAML timestamp
 (`2001-12-14t21:59:43.10-05:00`, `2002-12-14`, `2024-03-10T10:30:00+0530`), converted to UTC.
 Typed decoding and encoding support `Array`, `HashMap` (`String` and integer keys), `FlatMap`
-(`String` and integer keys), `HashSet`, `Deque`, nullables, and `json.Value`.
+(`String` and integer keys), `HashSet`, `Deque`, integer and `String`-backed `enum`s, nullables,
+and `json.Value`.
 
 ### Field tags
 
@@ -100,12 +101,16 @@ each document["servers"].array as server : println(server["name"].string)
 - `decode_all` / `encode_all` read and write multi-document streams separated by `---`.
 - `decode_all_to[T]` / `encode_all_of[T]` read and write multi-document typed streams (such as Kubernetes manifests).
 - `from_value[T](value)` / `from_value_with[T](value, options)` and `to_value(item)` convert between `json.Value` and typed classes/structs without re-encoding or re-parsing — handy for dispatching on a dynamic discriminator field like `kind`.
+- `decode_file`, `decode_file_to[T]`, `decode_all_file`, `decode_all_file_to[T]`, `encode_file`, `encode_of_file`, `encode_all_file`, `encode_all_of_file`, and `Reader.from_file` read and write YAML files directly (returning `FileError`, which wraps `io.IoError` and `yaml.Error`).
+- `get_path`, `has_path`, `get_path_to[T]`, and `set_path` navigate and update nested documents with dotted/bracket paths (`"server.backends[0].port"`, escaped dots `"labels.app\\.io"`).
 
 ## Options and safety limits
 
 Use `DecodeOptions` with `decode_with`, `decode_all_with`, `decode_to_with`, `decode_all_to_with`,
-`from_value_with`, `decode_bytes*`, and `Reader`:
+`from_value_with`, `decode_bytes*`, `decode*_file*`, `Decoder`, and `Reader`:
 
+- `schema` (`Schema.core` default, `Schema.json` for strict JSON scalars, `Schema.failsafe` for all-string scalars)
+- `tag_resolver` (`?TagResolver`, default `null`): optional callback `fn(tag, value)(json.Value !Error)` for custom/unknown tags
 - `max_depth` (default `256`, clamped to `512`)
 - `max_nodes` (default `10_000_000`; `0` = unlimited)
 - `max_alias_expansions` (default `100_000`; `0` = unlimited)
@@ -115,11 +120,17 @@ Use `DecodeOptions` with `decode_with`, `decode_all_with`, `decode_to_with`, `de
 - `resolve_merge_keys` (default `true`): when `false`, `<<` is treated as a regular key
 
 Use `EncodeOptions` with `encode_with`, `encode_all_with`, `encode_of_with`, `encode_all_of_with`,
-`encode_*_into`, `encode_*_in`, `encode_*_to_writer`, and `Writer`:
+`encode_*_into`, `encode_*_in`, `encode_*_to_writer`, `encode*_file`, and `Writer`:
 
 - `indent` (default `2`, clamped to `1..9`)
 - `sort_keys` (default `false`): emit mapping keys and class/struct fields in sorted order
 - `explicit_start` (default `false`): emit a leading `---` before every document
+- `explicit_end` (default `false`): emit a trailing `...` after every document
+- `flow_style` (default `false`): emit collections in compact flow style (`{a: 1, b: [2, 3]}`)
+- `flow_level` (default `0` = disabled): switch collections at nesting depth `>= flow_level` to flow style
+- `quote_style` (`QuoteStyle.auto` default, `.single`, or `.double`; `.double` + `flow_style: true` emits JSON-compatible YAML)
+- `line_width` (default `0` = no wrapping): fold long single-line strings as `>-` blocks at word boundaries
+- `indent_sequences` (default `true`): when `false`, emit sequence dashes at the mapping key's indent (`key:\n- a`)
 - `max_depth` (default `256`, clamped to `512`)
 
 `encode` / `encode_of` safely detect cycles and excessive nesting, writing `(recursion)` or
@@ -131,9 +142,11 @@ Use `EncodeOptions` with `encode_with`, `encode_all_with`, `encode_of_with`, `en
 Alongside the simple `String`-based API, `valk-yaml` provides a safe zero-copy and streaming tier
 for hot paths and large multi-document files:
 
-- **Zero-copy byte-slice decoding**: `decode_bytes`, `decode_all_bytes`, `decode_bytes_to[T]`, and
-  `decode_all_bytes_to[T]` accept `local &[u8]` directly (from `ByteBuffer`, slices, network or
-  mmap buffers) with explicit bounds checks and no input copy.
+- **Zero-copy byte-slice decoding**: `decode`, `decode_all`, `decode_to[T]`, `decode_all_to[T]`,
+  and their `*_with` / `*_bytes*` variants accept `String | local &[u8]` directly (from `String`,
+  `ByteBuffer`, slices, network or mmap buffers) with explicit bounds checks and no input copy.
+- **Reusable `Decoder`**: `yaml.Decoder.new(options)` keeps internal scratch buffers and maps
+  allocated across calls (`decode`, `decode_all`, `decode_to`, `decode_all_to`, `reset`) for hot loops.
 - **Direct typed encoding**: `encode_of` and all `encode_of_*` variants serialize classes, structs,
   and containers straight to the output buffer without building an intermediate `json.Value` tree.
 - **Buffer-reusing & fixed-slice encoding**:
@@ -171,12 +184,14 @@ for hot paths and large multi-document files:
 - Comments, anchors (`&a`) and aliases (`*a`), merge keys (`<<: *base`, `<<: [*a, *b]`),
   explicit keys (`? key`), several documents (`---`, `...`), `%YAML` and `%TAG` directives.
 
-Scalars follow YAML 1.2's core schema: `null`, `~` and an empty value are null; `true` and
+Scalars follow YAML 1.2's core schema by default (`Schema.json` and `Schema.failsafe` are also
+available via `DecodeOptions.schema`): `null`, `~` and an empty value are null; `true` and
 `false` (and `True`, `TRUE`, ...) are bools; `12`, `0o17` and `0x1F` are integers; `1.5`, `1e3`,
 `.inf` and `.nan` are floats; everything else, and everything quoted, is a string. So `yes`, `on`
 and `0755` are the text and the integer they look like in YAML 1.2, not YAML 1.1's bool and octal
-number. The tags `!!str`, `!!int`, `!!float`, `!!bool`, `!!null`, and `!!binary` (base64) override
-that; a tag this package does not know keeps a scalar's text.
+number. Standard tags `!!str`, `!!int`, `!!float`, `!!bool`, `!!null`, `!!binary` (base64),
+`!!seq`, `!!map`, `!!set`, `!!omap`, and `!!pairs` are validated and enforced; unknown/custom tags
+keep their value by default or can be handled via `DecodeOptions.tag_resolver`.
 
 Mapping keys are strings, as written: `1: one` has the key `"1"`. By default, a mapping that gives
 a key twice is an error (`allow_duplicate_keys: true` overrides this), and merged keys come before
@@ -200,7 +215,8 @@ Floats always keep a `.` or an exponent, so they read back as floats.
 `.duplicate(message, line, column)` (a key given twice), `.type(message, line, column)` (a tag or
 a class field that does not fit), and `.limit(message, line, column)` (alias expansion, node count,
 input size, cycle, output buffer size, or nesting depth exceeded), with `E.message`, `E.line`,
-`E.column`, and `E.to_string()` getters:
+`E.column`, `E.to_string()`, and `E.format_with_source(source)` (renders the offending line with a
+caret pointer):
 
 ```rust
 yaml.decode(text) ! {

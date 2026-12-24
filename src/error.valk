@@ -1,3 +1,5 @@
+use valk.io
+
 /// Thrown when text is not YAML, or does not fit what it is read into.
 ///
 /// Each variant carries `(message, line, column)`. `line` and `column` say where the reader
@@ -38,6 +40,114 @@
             .duplicate(_, _, col) => col
             .type(_, _, col) => col
             .limit(_, _, col) => col
+        }
+    }
+
+    + fn to_string() String $auto {
+        return this.message
+    }
+
+    /// Formats the error together with the offending source line and a caret pointing at `column`.
+    ///
+    /// When `line` is `0` or `source` is empty, returns `this.message`.
+    + fn format_with_source(source: local &[u8]) String {
+        let ln = this.line
+        let col = this.column
+        if ln == 0 || source.length == 0 : return this.message
+        let src = has_utf8_bom(source) ? source.view(3, source.length - 3) : source
+        let len = src.length
+        let cur: uint = 1
+        let line_start: uint = 0
+        let i: uint = 0
+        while cur < ln && i < len {
+            let ch = src[i]
+            if ch == '\n' {
+                i++
+                cur++
+                line_start = i
+            } else if ch == '\r' {
+                i++
+                if i < len && src[i] == '\n' : i++
+                cur++
+                line_start = i
+            } else {
+                i++
+            }
+        }
+        let out = ByteBuffer.new(128)
+        out.write(this.message)
+        out.write(" (line ")
+        out.write_uint_ascii(ln)
+        if col > 0 {
+            out.write(", column ")
+            out.write_uint_ascii(col)
+        }
+        out.write_byte(')')
+        if cur != ln : return out.into_string()
+
+        let line_end = line_start
+        while line_end < len && src[line_end] != '\n' && src[line_end] != '\r' : line_end++
+
+        let ln_str = ln.to_string()
+        out.write("\n  ")
+        out.write(ln_str)
+        out.write(" | ")
+        out.write(src.view(line_start, line_end - line_start))
+        if col > 0 {
+            out.write("\n  ")
+            out.fill(' ', ln_str.length)
+            out.write(" | ")
+            let caret_offset: uint = col > 1 ? col - 1 : 0
+            // Expand tabs in the prefix to match rendered line characters
+            let pos = line_start
+            let chars: uint = 0
+            while pos < line_end && chars < caret_offset {
+                let b = src[pos]
+                if b == '\t' {
+                    out.write_byte('\t')
+                    chars++
+                    pos++
+                } else {
+                    if (b & 0xc0) != 0x80 {
+                        out.write_byte(' ')
+                        chars++
+                    }
+                    pos++
+                }
+            }
+            while chars < caret_offset {
+                out.write_byte(' ')
+                chars++
+            }
+            out.write_byte('^')
+        }
+        return out.into_string()
+    }
+}
+
+/// Thrown by file-based YAML helpers when either file I/O or YAML decoding/encoding fails.
++ union FileError {
+    io(io.IoError) $auto
+    yaml(Error) $auto
+
+    + get message: String {
+        return match this : String {
+            .io(e) => "I/O error: " + e.to_string()
+            .yaml(e) => e.message
+        }
+    }
+
+    + get line: uint {
+        return match this : uint {
+            .io(_) => 0
+            .yaml(e) => e.line
+        }
+    }
+
+    + get column: uint {
+        return match this : uint {
+            .io(_) => 0
+            .yaml(e) => e.column
         }
     }
 

@@ -8,6 +8,11 @@ value TAG_FLOAT ("tag:yaml.org,2002:float")
 value TAG_BOOL ("tag:yaml.org,2002:bool")
 value TAG_NULL ("tag:yaml.org,2002:null")
 value TAG_BINARY ("tag:yaml.org,2002:binary")
+value TAG_SEQ ("tag:yaml.org,2002:seq")
+value TAG_MAP ("tag:yaml.org,2002:map")
+value TAG_SET ("tag:yaml.org,2002:set")
+value TAG_OMAP ("tag:yaml.org,2002:omap")
+value TAG_PAIRS ("tag:yaml.org,2002:pairs")
 
 // Kinds of number text
 value NUM_NONE (0)
@@ -26,11 +31,14 @@ extend Parser {
         this.add_nodes(src, this.at, 1) !>
         this.scalar_text = text
         if tag.length == 0 {
-            if plain : return resolve_plain(text)
+            if plain : return resolve_plain_schema(text, this.schema)
             return text
         }
         if tag == TAG_STR || tag == "!" : return text
-        if tag == TAG_NULL : return null
+        if tag == TAG_NULL {
+            if !is_core_null(text) : this.fail_type(src, "'" + text + "' is not null")
+            return null
+        }
         if tag == TAG_BOOL {
             let value = resolve_plain(text)
             if !value.is_bool : this.fail_type(src, "'" + text + "' is not a bool")
@@ -51,7 +59,7 @@ extend Parser {
             return decoded
         }
         if is_seq_tag(tag) || is_map_tag(tag) : this.fail_type(src, "A scalar cannot have the tag '" + tag + "'")
-        // A tag this package does not know keeps the text as it is
+        // Unknown or custom tags keep the text as-is (or are transformed by `tag_resolver` in `finish`)
         return text
     }
 
@@ -86,6 +94,63 @@ extend Parser {
         }
         return text.to_float() ! this.fail_type(src, "'" + text + "' is out of range for a float")
     }
+}
+
+fn is_core_null(text: String) bool {
+    let n = text.length
+    if n == 0 : return true
+    if n == 1 : return text[0] == '~'
+    if n == 4 : return text == "null" || text == "Null" || text == "NULL"
+    return false
+}
+
+fn resolve_plain_schema(text: String, schema: Schema) json.Value {
+    if schema == .core : return resolve_plain(text)
+    if schema == .failsafe : return text
+    return resolve_json_plain(text)
+}
+
+// YAML 1.2 JSON Schema: only `null`, `true`/`false`, and JSON-syntax decimal numbers resolve.
+fn resolve_json_plain(text: String) json.Value {
+    let n = text.length
+    if n == 0 : return null
+    let c = text[0]
+    if c == 'n' && n == 4 && text == "null" : return null
+    if c == 't' && n == 4 && text == "true" : return true
+    if c == 'f' && n == 5 && text == "false" : return false
+    if (c >= '0' && c <= '9') || c == '-' {
+        let i: uint = c == '-' ? 1 : 0
+        if i >= n : return text
+        if text[i] == '0' {
+            i++
+            if i < n && is_digit(text[i]) : return text
+        } else if text[i] >= '1' && text[i] <= '9' {
+            i++
+            while i < n && is_digit(text[i]) : i++
+        } else {
+            return text
+        }
+        if i == n {
+            let number = text.to_int() ! return text.to_float() ! 0.0
+            return number
+        }
+        let is_float = false
+        if text[i] == '.' {
+            i++
+            if i >= n || !is_digit(text[i]) : return text
+            while i < n && is_digit(text[i]) : i++
+            is_float = true
+        }
+        if i < n && (text[i] == 'e' || text[i] == 'E') {
+            i++
+            if i < n && (text[i] == '+' || text[i] == '-') : i++
+            if i >= n || !is_digit(text[i]) : return text
+            while i < n && is_digit(text[i]) : i++
+            is_float = true
+        }
+        if i == n && is_float : return text.to_float() ! 0.0
+    }
+    return text
 }
 
 fn resolve_plain(text: String) json.Value {
@@ -290,8 +355,8 @@ fn is_scalar_tag(tag: String) bool {
     return tag == TAG_STR || tag == TAG_INT || tag == TAG_FLOAT || tag == TAG_BOOL || tag == TAG_NULL || tag == TAG_BINARY
 }
 fn is_seq_tag(tag: String) bool {
-    return tag == "tag:yaml.org,2002:seq" || tag == "tag:yaml.org,2002:omap" || tag == "tag:yaml.org,2002:pairs"
+    return tag == TAG_SEQ || tag == TAG_OMAP || tag == TAG_PAIRS
 }
 fn is_map_tag(tag: String) bool {
-    return tag == "tag:yaml.org,2002:map" || tag == "tag:yaml.org,2002:set"
+    return tag == TAG_MAP || tag == TAG_SET
 }
