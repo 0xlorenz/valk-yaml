@@ -14,7 +14,7 @@ vman install github.com/0xlorenz/valk-yaml
 
 ## Quick start
 
-```rust
+```v
 use yaml
 use valk.fs
 
@@ -64,7 +64,7 @@ For untyped documents, `yaml.decode(text)` returns a standard `json.Value`, and 
 | Typed dispatch | Re-encode & re-parse | `from_value[T](val)` / `from_value_with[T](val, opts)` / `to_value(item)` (no re-parsing) |
 | File I/O | `fs.read` + `decode` | `decode_file*`, `encode*_file`, `Reader.from_file` (returns `FileError`) |
 
-```rust
+```v
 // Pull one document at a time from a stream or byte slice, reusing internal buffers
 let reader = yaml.Reader.new(stream) // or yaml.Reader.from_bytes(buf.view())
 while true {
