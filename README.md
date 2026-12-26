@@ -2,7 +2,7 @@
 
 Fast, pure-Valk YAML 1.2 parser and serializer — decode straight into typed classes or dynamic documents with zero OS dependencies.
 
-**[Examples](example/) · [API Reference](docs/api.md) · [Full API](docs/api-full.md)**
+**[API Reference](docs/api.md) · [Full API](docs/api-full.md)**
 
 ## Install
 
