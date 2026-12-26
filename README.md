@@ -14,6 +14,8 @@ vman install github.com/0xlorenz/valk-yaml
 
 ## Quick start
 
+### Typed classes
+
 ```v
 use yaml
 use valk.fs
@@ -40,7 +42,34 @@ fn main() {
 }
 ```
 
-For untyped documents, `yaml.decode(text)` returns a standard `json.Value`, and `yaml.encode(doc)` writes it back out.
+### Dynamic documents
+
+When the schema isn't fixed ahead of time, `yaml.decode()` returns a standard `json.Value` that you can index, query by path, modify, and write back with `yaml.encode()`:
+
+```v
+use yaml
+use valk.json
+
+fn main() {
+    let doc = yaml.decode("
+name: my-service
+debug: true
+server:
+  host: 127.0.0.1
+  backends:
+    - port: 8001
+    - port: 8002
+") ! panic(E.message)
+
+    // Direct indexing or dot/bracket path queries
+    println(doc["name"].string)
+    println(yaml.get_path(doc, "server.backends[0].port").int)
+
+    // Update a nested value and serialize back to YAML
+    yaml.set_path(doc, "server.host", json.new_string("0.0.0.0"))
+    print(yaml.encode(doc))
+}
+```
 
 ## Highlights
 
